@@ -2,29 +2,35 @@
 //! tuples or named argument structs; no caller-side `ScVal` construction is needed.
 //!
 //! Simulation does not submit a transaction. Preparation returns an unsigned
-//! transaction and a *predicted* return value; decode the confirmed transaction
-//! separately after signing, sending and waiting with the existing server APIs.
+//! transaction and a *predicted* return value. Submission helpers sign locally or
+//! accept a caller-signed envelope, wait for confirmation and decode its result.
 
 use serde::{de::DeserializeOwned, Serialize};
+use std::time::Duration;
 
 /// Typed event decoding errors and supported event inputs.
 pub use crate::contract_spec::{EventDecodeError, EventRef};
 use stellar_baselib::{
     account::Account,
     address::{Address, AddressTrait},
+    keypair::{Keypair, KeypairBehavior},
     operation::Operation,
     transaction::Transaction,
+    transaction::TransactionBehavior,
     transaction_builder::{TransactionBuilder, TransactionBuilderBehavior},
     xdr::{
-        ContractEventBody, ContractEventType, DiagnosticEvent, ScAddress, ScError, ScSpecEntry,
-        ScSpecTypeDef, ScVal,
+        ContractEventBody, ContractEventType, DiagnosticEvent, OperationBody, ScAddress, ScError,
+        ScSpecEntry, ScSpecTypeDef, ScVal, SorobanAuthorizationEntry, SorobanCredentials,
     },
 };
 
 use crate::{
     contract_spec::{ContractMetadata, ContractSpec, SpecError},
-    soroban_rpc::{SimulateTransactionResponse, TransactionDetails, TransactionStatus},
-    transaction::assemble_transaction,
+    soroban_rpc::{
+        GetTransactionResponse, SendTransactionResponse, SendTransactionStatus,
+        SimulateTransactionResponse, TransactionDetails, TransactionStatus,
+    },
+    transaction::{assemble_transaction, TransactionEnvelopeSource},
     Server, SimulationOptions,
 };
 
@@ -75,6 +81,26 @@ pub enum CallError<E = ContractFailure> {
     /// The response is missing a required value or is not a confirmed success.
     #[error("invalid invocation response: {0}")]
     InvalidResponse(String),
+    /// Local-key submission cannot approve additional Soroban authorizers.
+    #[error("Soroban authorization required; use prepare and submit_signed")]
+    AuthorizationRequired,
+    /// A local envelope signer has no secret key.
+    #[error("local signer {0} has no secret key; use submit_signed for external signing")]
+    InvalidSigner(String),
+    /// RPC rejected the submission. No automatic resubmission is performed.
+    #[error("transaction submission rejected: {0:?}")]
+    SubmissionRejected(Box<SendTransactionResponse>),
+    /// Confirmation could not be obtained; the transaction may still execute.
+    #[error("confirmation unavailable for transaction {hash}: {source}")]
+    Confirmation {
+        /// Submitted transaction hash (the outer hash for a fee bump).
+        hash: String,
+        /// Polling failure or timeout.
+        #[source]
+        source: Box<crate::error::Error>,
+        /// Last response, if available.
+        last_response: Option<Box<GetTransactionResponse>>,
+    },
 }
 
 /// Fee, expiration, and simulation settings for an invocation.
@@ -104,6 +130,72 @@ pub struct PreparedInvocation<T> {
     /// Predicted value; not a confirmed on-chain result.
     pub simulated_value: T,
 }
+
+impl<T> PreparedInvocation<T> {
+    /// Inspect the authorization entries returned by simulation.
+    pub fn auth_entries(&self) -> Result<&[SorobanAuthorizationEntry], SpecError> {
+        match self.transaction.operations.as_deref() {
+            Some([op]) => match &op.body {
+                OperationBody::InvokeHostFunction(invoke) => Ok(invoke.auth.as_ref()),
+                _ => Err(SpecError::Conversion(
+                    "expected a contract invocation".into(),
+                )),
+            },
+            _ => Err(SpecError::Conversion(
+                "expected one invocation operation".into(),
+            )),
+        }
+    }
+
+    /// Replace auth entries before signing the transaction envelope.
+    ///
+    /// Approve only entries you have inspected. This does not sign entries,
+    /// re-simulate, or adjust resource estimates. Custom account authorization
+    /// may require enforcement-mode simulation and reassembly before signing.
+    pub fn set_auth_entries(
+        &mut self,
+        entries: Vec<SorobanAuthorizationEntry>,
+    ) -> Result<(), SpecError> {
+        if !self.transaction.signatures.is_empty() {
+            return Err(SpecError::Conversion(
+                "set authorization before signing the transaction".into(),
+            ));
+        }
+        let entries = entries
+            .try_into()
+            .map_err(|_| SpecError::Conversion("too many authorization entries".into()))?;
+        match self.transaction.operations.as_deref_mut() {
+            Some([op]) => match &mut op.body {
+                OperationBody::InvokeHostFunction(invoke) => {
+                    invoke.auth = entries;
+                    Ok(())
+                }
+                _ => Err(SpecError::Conversion(
+                    "expected a contract invocation".into(),
+                )),
+            },
+            _ => Err(SpecError::Conversion(
+                "expected one invocation operation".into(),
+            )),
+        }
+    }
+}
+
+/// A confirmed on-chain return value and its complete RPC response.
+#[derive(Debug)]
+pub struct ConfirmedInvocation<T> {
+    /// Actual return value, not the simulation prediction.
+    pub value: T,
+    /// Submitted transaction hash (the outer hash for a fee bump).
+    pub hash: String,
+    /// Ledger containing the transaction.
+    pub ledger: u32,
+    /// Complete response, including metadata and events.
+    pub response: GetTransactionResponse,
+}
+
+/// Default time spent waiting for a submitted invocation to confirm.
+pub const DEFAULT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A contract interface snapshot discovered over RPC.
 ///
@@ -290,6 +382,99 @@ impl Invocation<'_, '_> {
         Ok(PreparedInvocation {
             transaction: assemble_transaction(&tx, sim)?,
             simulated_value: value,
+        })
+    }
+
+    /// Prepare, sign the envelope locally, send and decode the confirmed value.
+    ///
+    /// The source snapshot is not advanced. Additional Soroban authorizers
+    /// require the explicit prepare/authorize/sign/submit_signed workflow.
+    pub async fn submit<T: DeserializeOwned>(
+        &self,
+        source: &Account,
+        network: &str,
+        signers: &[Keypair],
+    ) -> Result<ConfirmedInvocation<T>, CallError> {
+        self.try_submit(source, network, signers, InvocationOptions::default())
+            .await
+    }
+
+    /// Submit with explicit invocation options and caller-defined contract errors.
+    pub async fn try_submit<T: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        source: &Account,
+        network: &str,
+        signers: &[Keypair],
+        options: InvocationOptions,
+    ) -> Result<ConfirmedInvocation<T>, CallError<E>> {
+        if let Some(signer) = signers.iter().find(|signer| !signer.can_sign()) {
+            return Err(CallError::InvalidSigner(signer.public_key()));
+        }
+        let mut prepared = self.try_prepare::<T, E>(source, network, options).await?;
+        if prepared
+            .auth_entries()?
+            .iter()
+            .any(|entry| !matches!(entry.credentials, SorobanCredentials::SourceAccount))
+        {
+            return Err(CallError::AuthorizationRequired);
+        }
+        // Validate mutable transaction fields before using the legacy signing API.
+        prepared
+            .transaction
+            .try_signature_base()
+            .map_err(|_| crate::error::Error::TransactionError)?;
+        prepared.transaction.sign(signers);
+        self.submit_signed(&prepared.transaction).await
+    }
+
+    /// Send a caller-signed envelope, wait and decode this invocation's result.
+    ///
+    /// Does not mutate, sign, simulate or automatically retry submission. The
+    /// caller must supply an envelope for this call and finalize its auth,
+    /// resources and signatures first. Ordinary and fee-bump envelopes work alike.
+    pub async fn submit_signed<T: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        transaction: impl TransactionEnvelopeSource,
+    ) -> Result<ConfirmedInvocation<T>, CallError<E>> {
+        self.submit_signed_with_timeout(transaction, DEFAULT_CONFIRMATION_TIMEOUT)
+            .await
+    }
+
+    /// Submit a signed envelope with an explicit confirmation timeout.
+    ///
+    /// This timeout is independent of the transaction's on-chain expiration.
+    /// A confirmation error preserves the hash; check it before sending again.
+    pub async fn submit_signed_with_timeout<T: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        transaction: impl TransactionEnvelopeSource,
+        max_wait: Duration,
+    ) -> Result<ConfirmedInvocation<T>, CallError<E>> {
+        let sent = self.client.server.send_transaction(transaction).await?;
+        if !matches!(
+            sent.status,
+            SendTransactionStatus::Pending | SendTransactionStatus::Duplicate
+        ) {
+            return Err(CallError::SubmissionRejected(Box::new(sent)));
+        }
+        let response = self
+            .client
+            .server
+            .wait_transaction(&sent.hash, max_wait)
+            .await
+            .map_err(|(source, last_response)| CallError::Confirmation {
+                hash: sent.hash.clone(),
+                source: Box::new(source),
+                last_response: last_response.map(Box::new),
+            })?;
+        let value = self.decode_transaction(&response)?;
+        let ledger = response
+            .ledger
+            .ok_or_else(|| CallError::InvalidResponse("missing confirmed ledger".into()))?;
+        Ok(ConfirmedInvocation {
+            value,
+            hash: sent.hash,
+            ledger,
+            response,
         })
     }
 

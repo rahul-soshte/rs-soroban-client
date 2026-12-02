@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        flags: ["--no-default-features", "--no-default-features --features contract-spec"]
+        flags: ["--no-default-features", "--no-default-features --features contract-spec", "--no-default-features --features contract-spec-macros"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -18,6 +18,10 @@ jobs:
           toolchain: "1.93.0"
       - run: cargo check ${{ matrix.flags }} --examples
       - run: cargo test ${{ matrix.flags }} --lib --tests
+      - if: contains(matrix.flags, 'contract-spec-macros')
+        run: cargo test --manifest-path contract-spec-macros/Cargo.toml
+      - if: contains(matrix.flags, 'contract-spec-macros')
+        run: cargo check --manifest-path tests/contracts/bindings-consumer/Cargo.toml
 
   fixture:
     runs-on: ubuntu-latest

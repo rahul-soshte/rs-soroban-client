@@ -423,6 +423,9 @@ impl ContractSpec {
                         let mut found = false;
                         for c in u.cases.iter() {
                             if let ScSpecUdtUnionCaseV0::TupleV0(c) = c {
+                                // Upstream treats a zero-field tuple case as
+                                // a missing payload. Keep its empty tuple tag.
+                                found |= c.type_.is_empty();
                                 for t in c.type_.iter() {
                                     found |= self.needs_native_bridge(t, seen, depth + 1)?;
                                 }

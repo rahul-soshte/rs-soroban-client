@@ -10,7 +10,7 @@ keywords = ["stellar", "soroban", "rust"]
 authors = ["Rahul Soshte <rahul.soshte47@gmail.com>"]
 
 [package.metadata.docs.rs]
-features = ["contract-spec"]
+features = ["contract-spec-macros"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -29,6 +29,7 @@ soroban-spec-tools = { version = "=30.0.1", optional = true }
 wasmparser = { version = "0.116.1", optional = true }
 ethnum = { version = "1.3.2", features = ["serde"], optional = true }
 serde-content = { version = "0.1.2", default-features = false, features = ["std", "serde"], optional = true }
+soroban-client-macros = { version = "0.8.0", path = "contract-spec-macros", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.43.0", features = ["full", "macros"] }
@@ -46,7 +47,12 @@ contract-spec = [
   "dep:serde-content",
   "serde_json/arbitrary_precision",
 ]
+contract-spec-macros = ["contract-spec", "dep:soroban-client-macros"]
 
 [[example]]
 name = "typed_contract"
 required-features = ["contract-spec"]
+
+[[example]]
+name = "contract_bindings"
+required-features = ["contract-spec-macros"]

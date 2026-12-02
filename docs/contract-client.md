@@ -1,248 +1,324 @@
-# Native contract calls
+# Calling Soroban contracts
 
-## Enable the feature
+| If you… | Enable | Call |
+| --- | --- | --- |
+| Have the contract Wasm or binary spec when you build your app | `contract-spec-macros` | `generated_client.add(2, 3)` |
+| Discover the contract interface at runtime | `contract-spec` | `dynamic_client.call("add", &(2u32, 3u32))` |
 
-Enable `contract-spec` (Rust 1.93+). Add Serde if you use custom Rust structs or
-enums:
+Both use native Rust arguments and return values. `contract-spec-macros`
+enables `contract-spec`, so you can use both with one feature flag.
+
+## Set up the Testnet example
+
+With Rust 1.93 or later, add these dependencies to your app:
 
 ```toml
 [dependencies]
-soroban-client = { version = "0.8", features = ["contract-spec"] }
-serde = { version = "1", features = ["derive"] }
+soroban-client = { version = "0.8", features = ["contract-spec-macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-## Without and with `contract-spec`
+Deploy the [native fixture](../tests/README.md#testnet-deployment-test) on
+Testnet. Keep the printed contract ID and choose an existing Testnet account
+address as the source for simulation. You don't need its signing key to
+simulate.
 
-These examples simulate a deployed function `add(a: u32, b: u32) -> u32` using an
-existing `server`, `contract_id`, `source_account`, and `network_passphrase`.
+## Generate a client
 
-### Without `contract-spec`
+Copy [`native-client.wasm`](../tests/fixtures/native-client.wasm) to
+`contracts/native-client.wasm` in your app. Put this in `src/main.rs`:
 
-```rust,ignore
+```rust
 use soroban_client::{
-    contract::{ContractBehavior, Contracts},
-    transaction::{TransactionBuilder, TransactionBuilderBehavior},
-    xdr::ScVal,
+    network::{NetworkPassphrase, Networks},
+    Options, Server,
 };
 
-let contract = Contracts::new(contract_id)?;
-let mut source = source_account.clone();
-let tx = TransactionBuilder::new(&mut source, network_passphrase, None)
-    .fee(1000u32)
-    .add_operation(contract.call(
-        "add",
-        Some(vec![ScVal::U32(2), ScVal::U32(3)]),
-    ))
-    .build();
+soroban_client::contract_bindings! {
+    pub mod native {
+        wasm = "contracts/native-client.wasm",
+    }
+}
 
-let simulation = server.simulate_transaction(&tx, None).await?;
-let (result, _) = simulation.to_result().ok_or("missing result")?;
-let value = match result {
-    ScVal::U32(value) => value,
-    _ => return Err("unexpected return type".into()),
-};
-assert_eq!(value, 5);
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let contract_id = args.next().ok_or("missing contract ID")?;
+    let source_address = args.next().ok_or("missing source account address")?;
+
+    let server = Server::new("https://soroban-testnet.stellar.org", Options::default())?;
+    let network_passphrase = Networks::testnet();
+    let source = server.get_account(&source_address).await?;
+    let generated_client = native::Client::new(&server, &contract_id, network_passphrase).await?;
+
+    let value = generated_client.add(2, 3)?.simulate(&source).await?;
+    println!("{value}"); // 5
+    Ok(())
+}
 ```
 
-### With `contract-spec`
+Run `cargo run -- CONTRACT_ID SOURCE_ADDRESS`. For your own contract, replace
+the Wasm file or use `spec = "contracts/my-contract.xdr"` with a binary SEP-48
+entry stream. Paths are relative to your app's `Cargo.toml`. The macro reads
+the artifact at build time; `Client::new` checks that the deployed interface
+exactly matches it at runtime. If the interface changes, update the artifact
+and rebuild.
+
+### Set a default contract ID
+
+Add `contract_id = "…",` next to `wasm` in the macro, using your deployed
+contract address. Then `native::Client::connect(&server, network_passphrase)`
+uses that address. Await it just like `Client::new`, which is still available
+when you choose the ID at runtime. Both check the deployed interface against
+the local artifact.
+
+## Discover the interface at runtime
+
+To use only the dynamic client, enable `contract-spec` instead of
+`contract-spec-macros`. No local artifact is needed. Replace the macro
+declaration and the generated client calls in the quickstart with the import
+and async code below, keeping the server, source, and network setup:
 
 ```rust,ignore
 use soroban_client::contract_client::Client;
 
-let client = Client::new(&server, contract_id).await?;
-let value: u32 = client.call("add", &(2u32, 3u32))?
-    .simulate(&source_account, network_passphrase).await?;
+let dynamic_client = Client::new(&server, &contract_id).await?;
+let value: u32 = dynamic_client.call("add", &(2u32, 3u32))?
+    .simulate(&source, network_passphrase).await?;
 assert_eq!(value, 5);
 ```
 
-The client validates argument counts and types against the contract's embedded
-interface, converts the inputs, and decodes the result. Simulation does not submit
-a transaction; use the preparation flow below to execute on-chain.
+`Client::new` reads the deployed contract's interface. Pass the function's
+exact name and a positional tuple: `()` for no arguments, `(value,)` for one.
+You can also pass a struct whose fields match the argument names. Add
+`serde = { version = "1", features = ["derive"] }` to derive `Serialize` or
+`Deserialize` for your own types. The generated client supplies these types
+for you.
 
-## Arguments and return values
+## Submit a call
 
-Pass arguments as a positional tuple: `()` for no arguments, `(value,)` for one,
-or `(a, b)` for two. You can also pass a struct whose field names match the
-function's inputs:
+Simulation doesn't send a transaction. To execute the call with a local
+`Keypair`, use the source account for that signer. `submit` simulates,
+prepares, signs, sends, and waits for confirmation.
 
-```rust,ignore
-#[derive(serde::Serialize)]
-struct AddArgs { a: u32, b: u32 }
-
-let call = client.call("add", &AddArgs { a: 2, b: 3 })?;
-```
-
-| Contract type | Rust representation |
-| --- | --- |
-| bool, signed/unsigned 32/64/128-bit integer | Corresponding primitive |
-| signed/unsigned 256-bit integer | `soroban_client::contract_spec::{I256, U256}` |
-| string, symbol, address | `String` / `&str`; addresses use StrKey strings |
-| bytes, bytesN | `Vec<u8>` / `[u8; N]` |
-| void | `()` |
-| timepoint, duration | `u64` seconds |
-| option, vector, tuple | `Option<T>`, `Vec<T>`, Rust tuple |
-| map | `BTreeMap<K, V>` / `HashMap<K, V>`, including tuple and struct keys |
-| struct, tuple struct | Rust struct deriving `Serialize` / `Deserialize` |
-| union | Externally tagged Serde enum with unit/newtype/tuple variants |
-| numeric enum | Serde enum; variant names map to the contract's numeric values |
-
-Use Serde rename attributes when Rust names differ from contract names. Numeric
-enums use the specification's discriminants, not Rust variant positions.
-For function outputs declared as `Result<T, E>`, request `T`; failures are returned
-through `CallError`.
-
-### Maps with composite keys
-
-Pass a native map directly; no wrapper or manual key encoding is needed:
+**Generated client**
 
 ```rust,ignore
-use std::collections::BTreeMap;
-
-let values = BTreeMap::from([((1u32, 2u32), 10i128)]);
-let result: BTreeMap<(u32, u32), i128> = client.call("echo_map", &(&values,))?
-    .simulate(&source_account, network_passphrase).await?;
-assert_eq!(result, values);
+let confirmed = generated_client.add(2, 3)?.submit(&source, &[signer]).await?;
+println!("Confirmed value: {}", confirmed.value);
 ```
 
-`HashMap` works the same way; input and output collections need not be the same
-type. Keys can use supported tuples, structs, enums, or nested containers. Maps
-also work inside arguments and return types such as structs and unions. The
-adapter sorts encoded keys in Stellar's order and rejects duplicate encoded keys.
+**Dynamic client**
+
+```rust,ignore
+let confirmed = dynamic_client.call("add", &(2u32, 3u32))?
+    .submit::<u32>(&source, network_passphrase, &[signer]).await?;
+println!("Confirmed value: {}", confirmed.value);
+```
+
+Both return the confirmed value, hash, ledger, and RPC response. The SDK
+doesn't advance your local source account snapshot: refresh it before another
+submission. For fees, transaction expiration, and simulation settings, pass
+`InvocationOptions` to generated `submit_with_options` or dynamic `try_submit`.
+The fee option is the inclusion bid; the simulated resource fee is added to it.
+
+### Sign with a wallet or external signer
+
+With a generated client, prepare the call and export the unsigned envelope:
+
+```rust,ignore
+use soroban_client::xdr::{Limits, WriteXdr};
+
+let call = generated_client.add(2, 3)?;
+let prepared = call.prepare(&source).await?;
+let unsigned_xdr = prepared.transaction.try_to_envelope()?.to_xdr_base64(Limits::none())?;
+```
+
+Send `unsigned_xdr` to your signer. When it returns the signed envelope as
+`signed_xdr`, submit it with the same call:
+
+```rust,ignore
+use soroban_client::transaction::{Transaction, TransactionBehavior};
+
+let signed = Transaction::from_xdr_envelope(&signed_xdr, network_passphrase)?;
+let confirmed = call.submit_signed(signed).await?;
+```
+
+For the dynamic client, build `call` with `dynamic_client.call("add", &(2u32, 3u32))?`
+and use `call.prepare::<u32>(&source, network_passphrase).await?`. The envelope
+steps are the same; submit with `call.submit_signed::<u32, ContractFailure>(signed).await?`,
+where `ContractFailure` is from `soroban_client::contract_client`, or use your own
+error type. `prepared.simulated_value` is a prediction; `confirmed.value` is the
+on-chain result.
 
 ## Handle contract errors
 
-Derive `Deserialize` on your error enum and match the contract's variant names:
+For a contract method returning `Result<T, E>`, a successful call gives you `T`;
+a declared contract failure is available through `CallError::Contract`.
+
+**Generated client:** use the generated error enum.
+
+```rust,ignore
+use soroban_client::contract_client::CallError;
+
+match generated_client.add(u32::MAX, 1)?.simulate(&source).await {
+    Ok(value) => println!("{value}"),
+    Err(CallError::Contract(native::types::ArithmeticFailure::Overflow)) => {
+        println!("Addition overflowed");
+    }
+    Err(error) => return Err(error.into()),
+}
+```
+
+**Dynamic client:** use `try_simulate` with an enum whose variants match the spec.
 
 ```rust,ignore
 use soroban_client::contract_client::CallError;
 
 #[derive(Debug, serde::Deserialize)]
-enum ArithmeticFailure { Overflow }
+enum ArithmeticFailure {
+    Overflow,
+}
 
-let call = client.call("add", &(u32::MAX, 1u32))?;
-match call.try_simulate::<u32, ArithmeticFailure>(&source_account, network_passphrase).await {
+let call = dynamic_client.call("add", &(u32::MAX, 1u32))?;
+match call.try_simulate::<u32, ArithmeticFailure>(&source, network_passphrase).await {
     Ok(value) => println!("{value}"),
-    Err(CallError::Contract(ArithmeticFailure::Overflow)) => println!("overflow"),
-    Err(CallError::UnknownContract(error)) => println!("unmapped contract error {}", error.code),
-    Err(other) => return Err(other.into()),
+    Err(CallError::Contract(ArithmeticFailure::Overflow)) => println!("Addition overflowed"),
+    Err(error) => return Err(error.into()),
 }
 ```
 
-Unknown, ambiguous, or unmapped contract errors retain their numeric code and
-available symbolic matches. Without an application enum, `simulate::<T>` and
-`prepare::<T>` return structured `ContractFailure` values in `CallError::Contract`.
-If a failed simulation has no usable structured diagnostics, it returns
-`CallError::Simulation` instead of a typed contract variant.
-
-For errors used as ordinary arguments, fields, containers, or event parameters,
-use `xdr::ScError` for a generic `Error` type. For a declared contract-error enum,
-derive `Serialize`/`Deserialize` on your matching Rust enum. Generic errors retain
-unknown contract codes and host error classes; declared enums reject unknown
-codes. These values are data, not `CallError::Contract`.
-
-Use ordinary Rust `Result<T, E>` for `Result` arguments and nested fields,
-containers, or event parameters. `Ok` encodes as its payload; `Err` encodes as
-an error value, with `E` using `ScError` or a matching declared error enum.
-Top-level invocation outputs still return `T` on success and `CallError` on
-failure. Because the wire has no extra `Result` tag, `Ok` payloads that encode
-directly as an error (including `Ok(Err(...))`) are rejected. Errors inside a
-successful container remain valid.
-
-## Submit a transaction
-
-```rust,ignore
-use soroban_client::transaction::TransactionBehavior;
-
-let call = client.call("add", &(2u32, 3u32))?;
-let prepared = call.prepare::<u32>(&source_account, network_passphrase).await?;
-let mut transaction = prepared.transaction;
-transaction.sign(&signers);
-let sent = server.send_transaction(transaction).await?;
-let confirmed = server.wait_transaction(&sent.hash, std::time::Duration::from_secs(90))
-    .await.map_err(|(error, _)| error)?;
-let actual = call.decode_transaction::<u32, ArithmeticFailure>(&confirmed)?;
-```
-
-`prepared.simulated_value` is a prediction. Decode the confirmed response for the
-same invocation to obtain its actual result.
-
-- `try_prepare::<T, E>` and `try_simulate_with_options::<T, E>` accept
-  `InvocationOptions` for fees, timeout, and simulation/auth settings.
-- Source accounts are not advanced locally. Refresh them before sequential
-  submissions and coordinate sequence numbers for concurrent transactions.
-- Sign non-source-account authorizations yourself. Archived state returns
-  `RestorationRequired`; restoration is not automatic.
-- Use `operation()` or `transaction()` for custom transaction workflows.
+Without a custom error enum, dynamic `simulate::<T>` and `prepare::<T>` use
+`ContractFailure`, which includes the numeric code and any symbolic matches.
+A failure that can't be mapped to a typed enum returns
+`CallError::UnknownContract`; a failed simulation without usable structured
+diagnostics returns `CallError::Simulation`.
 
 ## Decode contract events
 
-For the `Added { value: u32 }` event emitted by the fixture's `add` function:
+The fixture emits one `Added` event when `add` succeeds. Get it from the
+confirmed invocation returned by either client's `submit` or `submit_signed`:
 
 ```rust,ignore
-#[derive(Debug, serde::Deserialize)]
-struct Added { value: u32 }
+let (_, events) = confirmed.response.to_events().ok_or("missing contract events")?;
+let event = events.iter().flatten().next().ok_or("missing Added event")?;
+```
 
-let (_, rows) = confirmed.to_events().ok_or("missing events")?;
-for event in rows.iter().flatten() {
-    let added: Added = client.decode_event(event)?;
-    println!("{}", added.value);
+**Generated client:** the event type selects its definition.
+
+```rust,ignore
+let added: native::events::Added = generated_client.decode_event(event)?;
+assert_eq!(added.value, confirmed.value);
+```
+
+**Dynamic client:** derive `Deserialize` on a struct and select the definition
+by name if multiple events might match.
+
+```rust,ignore
+#[derive(serde::Deserialize)]
+struct Added {
+    value: u32,
 }
+
+let added: Added = dynamic_client.decode_event_as("Added", event)?;
+assert_eq!(added.value, confirmed.value);
 ```
 
-Pass an `EventResponse` from `Server::get_events` the same way. Successful
-simulation contract events are also accepted, but do not represent confirmed
-emissions. Topic and data parameters are combined into the Rust struct, using
-the native types listed above, including composite-key maps and large integers.
+Both clients accept events from `Server::get_events` and successful
+simulation events as well. They check the emitting contract and payload.
+Simulation events aren't confirmed emissions.
 
-The client checks the emitting contract ID and matches the complete payload, not
-just its topic prefix. If multiple definitions match, it returns
-`EventDecodeError::Ambiguous`. Select a definition explicitly when needed:
+## Inspect an interface and its metadata
+
+The dynamic client exposes the discovered interface (SEP-48), contract metadata
+(SEP-46), and declared SEP claims (SEP-47):
 
 ```rust,ignore
-let added: Added = client.decode_event_as("Added", event)?;
+let spec = dynamic_client.spec();
+let metadata = dynamic_client.metadata();
+let claims = dynamic_client.sep_claims()?;
 ```
 
-Explicit selection still validates the prefix and parameter types. Malformed
-payloads, system/diagnostic events, and events marked as unsuccessful are rejected.
+With a generated client, access the discovered client through `.inner()` or
+read the local snapshot with `native::spec()`. To inspect a contract without
+creating a client, use `server.get_contract_spec`, `server.get_contract_metadata`,
+or `server.get_contract_sep_claims` with its address. Each fetches independently.
+Declared claims are not proof that a contract implements a SEP.
 
-## Read the interface and metadata
+## Arguments and return values
 
-`Client::new` fetches the contract's Wasm and reads its interface (SEP-48), metadata
-(SEP-46), and declared SEP claims (SEP-47). Reuse that snapshot:
+| Contract type | Rust representation |
+| --- | --- |
+| `bool`, 32/64/128-bit integers | Corresponding Rust primitive |
+| 256-bit integers | `soroban_client::contract_spec::{I256, U256}` |
+| String, symbol, address | `String` or `&str`; addresses are StrKey strings |
+| `Bytes`, `BytesN` | Generated methods take `&[u8]` and return `Vec<u8>`; dynamic calls can also use fixed-size arrays for `BytesN` |
+| Void, timepoint, duration | `()` for void, `u64` seconds for timepoint and duration |
+| Options, vectors, tuples | `Option<T>`, `Vec<T>`, Rust tuples |
+| Maps | `BTreeMap<K, V>`; dynamic calls also support `HashMap<K, V>` |
+| Structs, unions, numeric enums | Generated types in `native::types` or matching Rust types with Serde; unions use externally tagged enums |
+| Generic `Val` | `soroban_client::xdr::ScVal` with an explicit XDR tag |
+| Generic `Error` as data | `soroban_client::xdr::ScError` |
 
-```rust,ignore
-let spec = client.spec();
-let metadata = client.metadata();
-let claims = client.sep_claims()?;
+Maps support composite keys such as tuples and structs. For example, the
+fixture's `echo_map` takes a `BTreeMap<(u32, u32), i128>` by reference on the
+generated client or as the single tuple argument `&(&values,)` on the dynamic
+client.
+
+Generated methods and fields use `snake_case`; types and variants use
+`UpperCamelCase`. A contract method that conflicts with a client method gets
+a `_contract` suffix, for example `new_contract`. For your own Serde types,
+rename fields or variants to match the contract when their names differ.
+
+Use ordinary `Result<T, E>` for result-valued inputs and nested fields. `Ok`
+encodes as its payload and `Err` as an error value, so an `Ok` payload that
+itself encodes directly as an error is rejected. A single unit argument in a
+dynamic call is `&((),)`. `Option<()>` can't distinguish `Some(())` from `None`
+on the wire.
+
+## Advanced signing and submission
+
+- **Additional Soroban authorization:** `submit` returns
+  `CallError::AuthorizationRequired` when separate authorizers are needed.
+  Use `prepare`, inspect `auth_entries()`, authorize the required entries
+  (for example with `authorize_entry` for a local account key), and replace
+  them with `set_auth_entries()` before signing the envelope. Replacing entries
+  doesn't re-simulate or update resources; custom account authorization may
+  require enforcement-mode simulation and reassembly before envelope signing.
+  Account for the resource fee already included if reassembling a transaction.
+- **Fee sponsorship:** wrap the signed inner transaction in a
+  `FeeBumpTransaction`, sign it with the fee payer, and pass it to
+  `submit_signed`. Confirmation uses the outer hash. See the
+  [fee-bump example](../examples/fee_bump.rs).
+- **Confirmation and retries:** `submit_signed` sends the supplied envelope
+  unchanged. It doesn't verify that the envelope matches your call or retry
+  it automatically. The default confirmation wait is 90 seconds, independent
+  of transaction expiration. Use `submit_signed_with_timeout` to change it.
+  `CallError::Confirmation` retains the hash; check its status before
+  resubmitting. `CallError::SubmissionRejected` retains the rejection response.
+- **Manual assembly:** both clients expose `operation()` and `transaction()`
+  for custom flows. If you send and poll yourself, use `decode_transaction`
+  on the original call to decode the confirmed result. Archived state requires
+  restoration before submitting. Without either feature, use `Contracts::call`
+  to build an operation with `ScVal` arguments and `Server::simulate_transaction`
+  to simulate the transaction.
+
+## Limits and more examples
+
+- After a contract upgrade, recreate the dynamic client to refresh its
+  interface. Regenerate bindings if the deployed interface changed.
+- Built-in Stellar Asset Contracts have no Wasm, so interface discovery for
+  those contracts returns `ContractCodeNotFound`.
+- The macro doesn't support recursive contract types. Serde union types must
+  use unit, newtype, or tuple variants.
+
+From the repository checkout, with the same Testnet fixture:
+
+```sh
+cargo run --features contract-spec-macros --example contract_bindings -- CONTRACT_ID
+cargo run --features contract-spec --example typed_contract -- CONTRACT_ID
 ```
 
-For discovery without a client, use the server readers. Each fetches independently:
-
-```rust,ignore
-let spec = server.get_contract_spec(contract_id).await?;
-let metadata = server.get_contract_metadata(contract_id).await?;
-let claims = server.get_contract_sep_claims(contract_id).await?;
-```
-
-Metadata preserves duplicate keys. SEP claims combine all `sep` entries and
-deduplicate numbers in declaration order; malformed identifiers return an error.
-Claims are not proof that a contract implements a SEP.
-
-Unit `()` uses `Void` on the wire, including when the spec declares `Tuple([])`.
-Pass a single unit argument as `&((),)`, not `&()` (which means no arguments).
-`Option<()>` cannot distinguish `Some(())` from `None` on the wire.
-
-## Limitations
-
-- Recreate the client after a contract upgrade to refresh its interface.
-- Built-in Stellar Asset Contracts have no Wasm; discovery returns
-  `ContractCodeNotFound`. Missing or malformed interfaces also return errors.
-- Internally tagged/untagged enums and union struct variants are unsupported.
-- Generic `val` uses explicit `xdr::ScVal` for arguments, results and event
-  parameters, including inside containers. Primitive types are not inferred:
-  `ScVal::String` and `ScVal::Symbol`, for example, keep distinct wire tags.
-- The interface is a contract's self-description, not verification of its behavior.
-
-See [`examples/typed_contract.rs`](../examples/typed_contract.rs) for a runnable
-testnet example and [the testing instructions](../tests/README.md) to deploy its
-fixture.
+[`contract_bindings`](../examples/contract_bindings.rs) simulates and submits
+calls. [`typed_contract`](../examples/typed_contract.rs) reads metadata and
+simulates a call using the dynamic client.

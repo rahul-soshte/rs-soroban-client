@@ -113,6 +113,15 @@ pub mod contract_client;
 /// SEP-46/47/48 interface discovery and native value conversion.
 #[cfg(feature = "contract-spec")]
 pub mod contract_spec;
+/// Compile-time bindings for local SEP-48 contract interfaces.
+#[cfg(feature = "contract-spec-macros")]
+pub mod contract_bindings;
+/// Generate a typed RPC client from a local Wasm or binary SEP-48 spec snapshot.
+///
+/// Paths are relative to the consuming crate's `Cargo.toml`. No network access
+/// occurs during compilation. See `docs/contract-client.md` for usage.
+#[cfg(feature = "contract-spec-macros")]
+pub use soroban_client_macros::contract_bindings;
 mod friendbot;
 mod jsonrpc;
 mod server;

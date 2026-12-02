@@ -4,3 +4,7 @@
 /sdemo/Cargo.lock
 /tests/contracts/native/target
 /tests/contracts/native/Cargo.lock
+/contract-spec-macros/target
+/contract-spec-macros/Cargo.lock
+/tests/contracts/bindings-consumer/target
+/tests/contracts/bindings-consumer/Cargo.lock

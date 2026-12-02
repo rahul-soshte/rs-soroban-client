@@ -1,4 +1,4 @@
-//! Opt-in live acceptance test; see docs/contract-client.md for fixture build.
+//! Opt-in live acceptance test; see tests/README.md for fixture build.
 //! Invocation inputs and outputs are native values, except generic Val uses
 //! explicit ScVal to preserve wire tags. Deployment uses the upload/create APIs.
 #![cfg(feature = "contract-spec")]
