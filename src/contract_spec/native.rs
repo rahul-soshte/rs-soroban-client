@@ -1,11 +1,18 @@
-//! Preserve native maps, results, errors and explicit ScVal tags at the Serde boundary.
+//! Preserve wide integers, native maps, results, errors and explicit ScVal tags at the Serde boundary.
 //! Other subtrees are delegated to upstream JSON conversion.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::ParseIntError,
+    str::FromStr,
+};
 
-use serde::Serialize;
+use ethnum::{I256, U256};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_content::{Data, Number};
-use stellar_baselib::xdr::{ScError, ScMap, ScMapEntry, ScSpecTypeDef as T, Validate};
+use stellar_baselib::xdr::{
+    Int256Parts, ScError, ScMap, ScMapEntry, ScSpecTypeDef as T, UInt256Parts, Validate,
+};
 
 use super::{conversion, ContractSpec, ScSpecEntry, ScSpecUdtUnionCaseV0, ScVal, SpecError};
 
@@ -104,6 +111,28 @@ fn number(text: &str) -> Result<Value, SpecError> {
     ))
 }
 
+fn integer<N: DeserializeOwned + FromStr<Err = ParseIntError>>(
+    value: Value,
+) -> Result<N, SpecError> {
+    match value {
+        Value::String(text) => text
+            .parse()
+            .map_err(|e: ParseIntError| conversion(e.to_string())),
+        other => serde_content::Deserializer::new(other)
+            .coerce_numbers()
+            .deserialize()
+            .map_err(|e| conversion(e.to_string())),
+    }
+}
+
+fn integer_text(value: Value) -> Result<String, SpecError> {
+    match value {
+        Value::String(text) => Ok(text.into_owned()),
+        Value::Number(Number::U128(n)) => Ok(n.to_string()),
+        other => integer::<i128>(other).map(|n| n.to_string()),
+    }
+}
+
 pub(super) fn named_fields(
     values: Vec<(Value, Value)>,
 ) -> Result<BTreeMap<String, Value>, SpecError> {
@@ -135,8 +164,13 @@ fn to_json(value: Value, depth: usize) -> Result<serde_json::Value, SpecError> {
             Number::U32(n) => J::from(n),
             Number::I64(n) => J::from(n),
             Number::U64(n) => J::from(n),
-            Number::I128(n) => serde_json::to_value(n).map_err(|e| conversion(e.to_string()))?,
-            Number::U128(n) => serde_json::to_value(n).map_err(|e| conversion(e.to_string()))?,
+            // Wide spec types bypass JSON. Smaller spec types still accept a
+            // Rust i128/u128 input when it fits their range.
+            Number::I128(n) if n < 0 => {
+                J::from(i64::try_from(n).map_err(|e| conversion(e.to_string()))?)
+            }
+            Number::I128(n) => J::from(u64::try_from(n).map_err(|e| conversion(e.to_string()))?),
+            Number::U128(n) => J::from(u64::try_from(n).map_err(|e| conversion(e.to_string()))?),
             _ => return Err(conversion("floating-point contract values are unsupported")),
         },
         Value::Seq(v) => J::Array(
@@ -396,7 +430,14 @@ impl ContractSpec {
     ) -> Result<bool, SpecError> {
         nesting(depth)?;
         Ok(match ty {
-            T::Map(_) | T::Error | T::Result(_) | T::Val => true,
+            T::I128
+            | T::U128
+            | T::I256
+            | T::U256
+            | T::Map(_)
+            | T::Error
+            | T::Result(_)
+            | T::Val => true,
             T::Option(t) => self.needs_native_bridge(&t.value_type, seen, depth + 1)?,
             T::Vec(t) => self.needs_native_bridge(&t.element_type, seen, depth + 1)?,
             T::Tuple(t) => {
@@ -455,6 +496,30 @@ impl ContractSpec {
         }
         let encode = |v, t: &T| self.encode_native(v, t, depth + 1);
         match ty {
+            T::I128 => integer::<i128>(value).map(ScVal::from),
+            T::U128 => integer::<u128>(value).map(ScVal::from),
+            T::I256 => {
+                let n = I256::from_str_prefixed(&integer_text(value)?)
+                    .map_err(|e| conversion(e.to_string()))?;
+                let (hi, lo) = n.into_words();
+                Ok(ScVal::I256(Int256Parts {
+                    hi_hi: (hi >> 64) as i64,
+                    hi_lo: hi as u64,
+                    lo_hi: (lo >> 64) as u64,
+                    lo_lo: lo as u64,
+                }))
+            }
+            T::U256 => {
+                let n = U256::from_str_prefixed(&integer_text(value)?)
+                    .map_err(|e| conversion(e.to_string()))?;
+                let (hi, lo) = n.into_words();
+                Ok(ScVal::U256(UInt256Parts {
+                    hi_hi: (hi >> 64) as u64,
+                    hi_lo: hi as u64,
+                    lo_hi: (lo >> 64) as u64,
+                    lo_lo: lo as u64,
+                }))
+            }
             T::Val => {
                 // Use XDR's tagged Serde representation, not upstream's lossy
                 // generic JSON renderer (which merges string/symbol, etc.).
@@ -648,6 +713,25 @@ impl ContractSpec {
         }
         let decode = |v, t: &T| self.decode_native(v, t, depth + 1);
         match ty {
+            T::I128 | T::U128 | T::I256 | T::U256 => match (ty, value) {
+                (T::I128, ScVal::I128(parts)) => Ok(Value::from(i128::from(parts))),
+                (T::U128, ScVal::U128(parts)) => Ok(Value::from(u128::from(parts))),
+                (T::I256, ScVal::I256(parts)) => {
+                    let hi = (i128::from(parts.hi_hi) << 64) | i128::from(parts.hi_lo);
+                    let lo = (i128::from(parts.lo_hi) << 64) | i128::from(parts.lo_lo);
+                    Ok(Value::String(
+                        format!("{:-#x}", I256::from_words(hi, lo)).into(),
+                    ))
+                }
+                (T::U256, ScVal::U256(parts)) => {
+                    let hi = (u128::from(parts.hi_hi) << 64) | u128::from(parts.hi_lo);
+                    let lo = (u128::from(parts.lo_hi) << 64) | u128::from(parts.lo_lo);
+                    Ok(Value::String(
+                        format!("{:#x}", U256::from_words(hi, lo)).into(),
+                    ))
+                }
+                _ => Err(conversion("value does not match its declared integer type")),
+            },
             T::Val => {
                 from_json(serde_json::to_value(value).map_err(|e| conversion(e.to_string()))?)
             }

@@ -87,10 +87,83 @@ fn full_width_integer_boundaries() {
             element_type: Box::new(T::U128),
         })),
     );
-    assert!(ContractSpec::new(entries())
-        .unwrap()
+    let spec = ContractSpec::new(entries()).unwrap();
+    assert!(spec
         .encode(&"340282366920938463463374607431768211456", &T::U128)
         .is_err());
+    assert!(spec.encode(&u128::MAX, &T::I128).is_err());
+    assert!(spec.encode(&-1_i128, &T::U128).is_err());
+    assert!(spec.encode(&1.5_f64, &T::I128).is_err());
+    assert_eq!(spec.encode(&7_i128, &T::U32).unwrap(), ScVal::U32(7));
+    assert_eq!(
+        spec.encode(&u128::MAX.to_string(), &T::U128).unwrap(),
+        ScVal::from(u128::MAX)
+    );
+
+    // Exercise serde_json's private Number wrapper when the caller opts in.
+    if let Some(number) = serde_json::Number::from_u128(u128::MAX) {
+        assert_eq!(
+            spec.encode(&number, &T::U128).unwrap(),
+            ScVal::from(u128::MAX)
+        );
+    }
+}
+
+#[test]
+fn wide_integer_arguments_match_xdr() {
+    use ScSpecTypeDef as T;
+    let spec = ContractSpec::new(vec![function(
+        "wide",
+        &[
+            ("signed", T::I128),
+            ("unsigned", T::U128),
+            ("large_signed", T::I256),
+            ("large_unsigned", T::U256),
+        ],
+        T::Void,
+    )])
+    .unwrap();
+    let expected = vec![
+        ScVal::from(i128::MIN),
+        ScVal::from(u128::MAX),
+        ScVal::I256(Int256Parts {
+            hi_hi: -4,
+            hi_lo: 3,
+            lo_hi: 2,
+            lo_lo: 1,
+        }),
+        ScVal::U256(UInt256Parts {
+            hi_hi: 8,
+            hi_lo: 7,
+            lo_hi: 6,
+            lo_lo: 5,
+        }),
+    ];
+    let large_signed = I256::from_words((-4_i128 << 64) | 3, (2_i128 << 64) | 1);
+    let large_unsigned = U256::from_words((8_u128 << 64) | 7, (6_u128 << 64) | 5);
+    assert_eq!(
+        spec.encode_args(
+            "wide",
+            &(i128::MIN, u128::MAX, large_signed, large_unsigned)
+        )
+        .unwrap(),
+        expected
+    );
+
+    #[derive(Serialize)]
+    struct Args {
+        large_unsigned: U256,
+        large_signed: I256,
+        unsigned: u128,
+        signed: i128,
+    }
+    let args = Args {
+        large_unsigned,
+        large_signed,
+        unsigned: u128::MAX,
+        signed: i128::MIN,
+    };
+    assert_eq!(spec.encode_args("wide", &args).unwrap(), expected);
 }
 
 #[test]

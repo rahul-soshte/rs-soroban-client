@@ -45,7 +45,6 @@ contract-spec = [
   "dep:wasmparser",
   "dep:ethnum",
   "dep:serde-content",
-  "serde_json/arbitrary_precision",
 ]
 contract-spec-macros = ["contract-spec", "dep:soroban-client-macros"]
 

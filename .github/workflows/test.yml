@@ -18,10 +18,12 @@ jobs:
           toolchain: "1.93.0"
       - run: cargo check ${{ matrix.flags }} --examples
       - run: cargo test ${{ matrix.flags }} --lib --tests
+      - if: matrix.flags == '--no-default-features --features contract-spec'
+        run: cargo test --no-default-features --features contract-spec,serde_json/arbitrary_precision --test contract_spec
       - if: contains(matrix.flags, 'contract-spec-macros')
         run: cargo test --manifest-path contract-spec-macros/Cargo.toml
       - if: contains(matrix.flags, 'contract-spec-macros')
-        run: cargo check --manifest-path tests/contracts/bindings-consumer/Cargo.toml
+        run: cargo test --manifest-path tests/contracts/bindings-consumer/Cargo.toml
 
   fixture:
     runs-on: ubuntu-latest

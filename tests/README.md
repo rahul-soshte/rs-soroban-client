@@ -14,7 +14,7 @@ Macro tests use checked-in fixture snapshots and need no Wasm build or network:
 ```sh
 cargo test --features contract-spec-macros --test contract_bindings
 cargo test --manifest-path contract-spec-macros/Cargo.toml
-cargo check --manifest-path tests/contracts/bindings-consumer/Cargo.toml
+cargo test --manifest-path tests/contracts/bindings-consumer/Cargo.toml
 ```
 
 After deploying the matching native fixture, exercise generated calls, typed

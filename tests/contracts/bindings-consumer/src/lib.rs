@@ -15,3 +15,27 @@ pub fn record() -> contract::types::Record {
 pub fn map_key() -> contract::types::MapKey {
     contract::types::MapKey { a: 1, z: 2 }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    #[test]
+    fn bindings_do_not_change_downstream_float_deserialization() {
+        #[derive(Deserialize)]
+        struct Meta {
+            price: f64,
+        }
+
+        #[derive(Deserialize)]
+        struct Ticker {
+            symbol: String,
+            #[serde(flatten)]
+            meta: Meta,
+        }
+
+        let ticker: Ticker = serde_json::from_str(r#"{"symbol":"XLM","price":0.1234}"#).unwrap();
+        assert_eq!(ticker.symbol, "XLM");
+        assert_eq!(ticker.meta.price, 0.1234);
+    }
+}

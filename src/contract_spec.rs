@@ -258,6 +258,8 @@ impl ContractSpec {
     /// Convert a Rust value according to an interface type.
     /// Native maps support composite keys, including tuples and structs, and
     /// are sorted by encoded key order regardless of their Rust iteration order.
+    /// For JSON inputs, use decimal strings for `I128` or `U128` values outside
+    /// the JSON parser's exact integer range.
     pub fn encode<T: Serialize>(&self, value: &T, ty: &ScSpecTypeDef) -> Result<ScVal, SpecError> {
         self.encode_native(native::serialize(value)?, ty, 0)
     }
@@ -271,6 +273,9 @@ impl ContractSpec {
     }
 
     /// Decode a value into an ordinary Rust value.
+    ///
+    /// Use Rust `i128` and `u128` to preserve the full integer range. Decoding
+    /// into `serde_json::Value` is limited by the caller's `serde_json` features.
     pub fn decode<T: DeserializeOwned>(
         &self,
         value: &ScVal,
@@ -324,8 +329,7 @@ impl ContractSpec {
         self.decode(value, ty)
     }
 
-    // Adapt delegated Serde shapes to upstream JSON shapes. Native maps,
-    // results, error data and explicit generic values use the native bridge.
+    // Adapt only the Serde shapes delegated to upstream JSON conversion.
     fn normalize(
         &self,
         value: Value,
@@ -339,28 +343,6 @@ impl ContractSpec {
         }
         let recurse = |v, t: &T| self.normalize(v, t, decode, depth + 1);
         match ty {
-            T::I128 | T::U128 | T::I256 | T::U256 => {
-                let text = match value {
-                    Value::Number(n) => n.to_string(),
-                    Value::String(s) => s,
-                    _ => return Err(conversion("expected an integer")),
-                };
-                if decode && matches!(ty, T::I128 | T::U128) {
-                    serde_json::from_str(&text).map_err(|e| conversion(e.to_string()))
-                } else if decode && matches!(ty, T::I256) {
-                    Ok(Value::String(format!(
-                        "{:-#x}",
-                        I256::from_str_prefixed(&text).map_err(|e| conversion(e.to_string()))?
-                    )))
-                } else if decode && matches!(ty, T::U256) {
-                    Ok(Value::String(format!(
-                        "{:#x}",
-                        U256::from_str_prefixed(&text).map_err(|e| conversion(e.to_string()))?
-                    )))
-                } else {
-                    Ok(Value::String(text))
-                }
-            }
             T::Void => {
                 if decode && value.is_null() {
                     Ok(value)
