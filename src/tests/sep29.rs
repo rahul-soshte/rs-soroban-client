@@ -10,7 +10,7 @@ use crate::{
         TransactionBuilder, TransactionBuilderBehavior, TransactionEnvelopeSource,
     },
     xdr::{self, LedgerEntryData, LedgerKey, Limits, WriteXdr},
-    Options, SendTransactionOptions, Server,
+    MemoRequirement, Options, SendTransactionOptions, Server,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -45,13 +45,8 @@ fn payment(destination: &str) -> xdr::Operation {
 
 fn ledger_entry(destination: &Keypair, value: &[u8]) -> (String, Value) {
     let account_id = destination.xdr_account_id();
+    let key = memo_key(&account_id);
     let data_name = xdr::String64(DATA_NAME.try_into().unwrap());
-    let key = LedgerKey::Data(xdr::LedgerKeyData {
-        account_id: account_id.clone(),
-        data_name: data_name.clone(),
-    })
-    .to_xdr_base64(Limits::none())
-    .unwrap();
     let data = LedgerEntryData::Data(xdr::DataEntry {
         account_id,
         data_name,
@@ -62,6 +57,15 @@ fn ledger_entry(destination: &Keypair, value: &[u8]) -> (String, Value) {
     .unwrap();
     let entry = json!({"key": key, "xdr": data});
     (key, entry)
+}
+
+fn memo_key(account_id: &xdr::AccountId) -> String {
+    LedgerKey::Data(xdr::LedgerKeyData {
+        account_id: account_id.clone(),
+        data_name: xdr::String64(DATA_NAME.try_into().unwrap()),
+    })
+    .to_xdr_base64(Limits::none())
+    .unwrap()
 }
 
 async fn mock_client() -> (Server, MockServer) {
@@ -322,6 +326,78 @@ async fn standalone_check_never_submits() {
 }
 
 #[tokio::test]
+async fn reports_memo_requirements_in_input_order() {
+    let (client, mock) = mock_client().await;
+    let required = Keypair::random().unwrap();
+    let other_value = Keypair::random().unwrap();
+    let missing_flag = Keypair::random().unwrap().xdr_account_id();
+    let required_id = required.xdr_account_id();
+    let other_id = other_value.xdr_account_id();
+    let (_, required_entry) = ledger_entry(&required, b"1");
+    let (_, other_entry) = ledger_entry(&other_value, &[1]);
+    let ids = [missing_flag, required_id, other_id];
+    expect_lookup(
+        &mock,
+        ids.iter().map(memo_key).collect(),
+        json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"latestLedger": 1, "entries": [other_entry, required_entry]},
+        }),
+    )
+    .await;
+
+    assert!(client.get_memo_requirements(&[]).await.unwrap().is_empty());
+    let mut inputs = ids.to_vec();
+    inputs.push(ids[1].clone());
+    let expected = [false, true, false, true];
+    let results = client.get_memo_requirements(&inputs).await.unwrap();
+    assert_eq!(
+        results,
+        inputs
+            .into_iter()
+            .zip(expected)
+            .map(|(account_id, required)| MemoRequirement {
+                account_id,
+                required,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn splits_memo_requirements_at_the_rpc_key_limit() {
+    let (client, mock) = mock_client().await;
+    let ids: Vec<_> = (0..201)
+        .map(|byte| {
+            xdr::AccountId(xdr::PublicKey::PublicKeyTypeEd25519(xdr::Uint256(
+                [byte; 32],
+            )))
+        })
+        .collect();
+    for batch in [&ids[..200], &ids[200..]] {
+        expect_lookup(
+            &mock,
+            batch.iter().map(memo_key).collect(),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"latestLedger": 1, "entries": []}}),
+        )
+        .await;
+    }
+
+    let results = client.get_memo_requirements(&ids).await.unwrap();
+    assert_eq!(
+        results,
+        ids.into_iter()
+            .map(|account_id| MemoRequirement {
+                account_id,
+                required: false,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 #[ignore = "requires live Stellar testnet RPC and Friendbot"]
 async fn testnet_blocks_missing_memo_and_accepts_memo_or_muxed_destination() {
     let client = Server::new("https://soroban-testnet.stellar.org", Options::default()).unwrap();
@@ -347,6 +423,13 @@ async fn testnet_blocks_missing_memo_and_accepts_memo_or_muxed_destination() {
         .await
         .unwrap();
     assert_eq!(result.status, TransactionStatus::Success);
+
+    let requirements = client
+        .get_memo_requirements(&[receiver.xdr_account_id(), sender.xdr_account_id()])
+        .await
+        .unwrap();
+    assert!(requirements[0].required);
+    assert!(!requirements[1].required);
 
     let mut plain_source = sender_account.clone();
     let mut plain = build(

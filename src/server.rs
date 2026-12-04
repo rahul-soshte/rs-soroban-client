@@ -4,10 +4,12 @@ use crate::{error, soroban_rpc::*};
 use crate::{error::*, friendbot};
 use futures::TryFutureExt;
 use serde_json::json;
-use std::collections::hash_map::Entry;
 use std::option::Option;
 use std::time::Duration;
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+};
 use stellar_baselib::account::Account;
 use stellar_baselib::account::AccountBehavior;
 use stellar_baselib::address::{Address, AddressTrait};
@@ -29,6 +31,15 @@ pub const SUBMIT_TRANSACTION_TIMEOUT: u32 = 60 * 1000;
 pub struct SendTransactionOptions {
     /// Skip the SEP-29 memo requirement check for this submission. Defaults to `false`.
     pub skip_memo_required_check: bool,
+}
+
+/// An account and the result of its SEP-29 memo requirement lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoRequirement {
+    /// The queried account.
+    pub account_id: AccountId,
+    /// True only when the account's `config.memo_required` entry is exactly `b"1"`.
+    pub required: bool,
 }
 
 // Muxed addresses are accepted as transfer arguments, never in storage keys.
@@ -650,6 +661,26 @@ impl Server {
         self.check_envelope_memo_required(&envelope).await
     }
 
+    /// Look up the SEP-29 memo requirements for the given accounts.
+    ///
+    /// Returns one result per input in input order, including duplicates. A
+    /// missing flag or any value other than `b"1"` yields `required: false`.
+    /// This does not check whether an account exists. Each RPC request looks up
+    /// flags for up to 200 distinct accounts; an empty input makes no request.
+    pub async fn get_memo_requirements(
+        &self,
+        account_ids: &[AccountId],
+    ) -> Result<Vec<MemoRequirement>, Error> {
+        let required_accounts = self.lookup_required_memos(account_ids.iter()).await?;
+        Ok(account_ids
+            .iter()
+            .map(|account_id| MemoRequirement {
+                account_id: account_id.clone(),
+                required: required_accounts.contains(account_id),
+            })
+            .collect())
+    }
+
     async fn check_envelope_memo_required(
         &self,
         envelope: &TransactionEnvelope,
@@ -666,10 +697,7 @@ impl Server {
             return Ok(());
         }
 
-        let data_name = String64::try_from(b"config.memo_required".to_vec())
-            .expect("SEP-29 data name fits in String64");
-        let mut operation_indices = HashMap::new();
-        let mut keys = Vec::new();
+        let mut destinations = Vec::new();
         for (index, operation) in operations.iter().enumerate() {
             let destination = match &operation.body {
                 OperationBody::Payment(op) => &op.destination,
@@ -681,52 +709,69 @@ impl Server {
             let MuxedAccount::Ed25519(public_key) = destination else {
                 continue;
             };
-            let key = LedgerKey::Data(LedgerKeyData {
-                account_id: AccountId(PublicKey::PublicKeyTypeEd25519(public_key.clone())),
-                data_name: data_name.clone(),
-            });
-            if let Entry::Vacant(entry) = operation_indices.entry(key.clone()) {
-                entry.insert(index);
-                keys.push(key);
-            }
-        }
-        if keys.is_empty() {
-            return Ok(());
+            destinations.push((
+                index,
+                AccountId(PublicKey::PublicKeyTypeEd25519(public_key.clone())),
+            ));
         }
 
-        // An envelope has at most 100 operations, within the RPC limit of 200 keys.
-        let response = self.get_ledger_entries(keys).await?;
-        let mut first_required = None;
-        for entry in response.entries.unwrap_or_default() {
-            let key = entry.try_to_key()?;
-            let Some(index) = operation_indices.remove(&key) else {
-                return Err(Error::XdrError);
-            };
-            let LedgerKey::Data(key) = key else {
-                return Err(Error::XdrError);
-            };
-            let LedgerEntryData::Data(data) = entry.try_to_data()? else {
-                return Err(Error::XdrError);
-            };
-            if data.account_id != key.account_id || data.data_name != key.data_name {
-                return Err(Error::XdrError);
-            }
-            if AsRef::<[u8]>::as_ref(&data.data_value) == b"1"
-                && first_required
-                    .as_ref()
-                    .is_none_or(|(first_index, _)| index < *first_index)
-            {
-                first_required = Some((index, data.account_id));
-            }
-        }
-
-        if let Some((operation_index, account_id)) = first_required {
+        let required_accounts = self
+            .lookup_required_memos(destinations.iter().map(|(_, account_id)| account_id))
+            .await?;
+        if let Some((operation_index, account_id)) = destinations
+            .into_iter()
+            .find(|(_, account_id)| required_accounts.contains(account_id))
+        {
             return Err(Error::AccountRequiresMemo {
                 account_id: account_id.to_string(),
                 operation_index,
             });
         }
         Ok(())
+    }
+
+    async fn lookup_required_memos<'a>(
+        &self,
+        account_ids: impl Iterator<Item = &'a AccountId>,
+    ) -> Result<HashSet<AccountId>, Error> {
+        const MAX_LEDGER_KEYS: usize = 200;
+        let data_name = String64(
+            "config.memo_required"
+                .try_into()
+                .expect("SEP-29 data name fits"),
+        );
+        let mut seen = HashSet::new();
+        let keys: Vec<_> = account_ids
+            .filter(|account_id| seen.insert(*account_id))
+            .map(|account_id| {
+                LedgerKey::Data(LedgerKeyData {
+                    account_id: account_id.clone(),
+                    data_name: data_name.clone(),
+                })
+            })
+            .collect();
+        let mut required_accounts = HashSet::new();
+        for keys in keys.chunks(MAX_LEDGER_KEYS) {
+            let mut pending: HashSet<_> = keys.iter().collect();
+            let response = self.get_ledger_entries(keys.to_vec()).await?;
+            for entry in response.entries.unwrap_or_default() {
+                let (LedgerKey::Data(key), LedgerEntryData::Data(data)) =
+                    (entry.try_to_key()?, entry.try_to_data()?)
+                else {
+                    return Err(Error::XdrError);
+                };
+                if key.account_id != data.account_id
+                    || key.data_name != data.data_name
+                    || !pending.remove(&LedgerKey::Data(key))
+                {
+                    return Err(Error::XdrError);
+                }
+                if data.data_value.0.as_slice() == b"1" {
+                    required_accounts.insert(data.account_id);
+                }
+            }
+        }
+        Ok(required_accounts)
     }
 
     /// # Call to RPC method [simulateTransaction]

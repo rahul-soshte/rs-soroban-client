@@ -192,6 +192,11 @@ let response = rpc
 
 [SEP-29]: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md
 
+To look up accounts before building a transaction, pass `G…` addresses parsed
+as `soroban_client::xdr::AccountId` to `rpc.get_memo_requirements(&account_ids)`.
+It returns one `{ account_id, required }` result per input. Only the flag value
+`"1"` means a memo is required. A missing flag or any other value yields `false`.
+
 
 ## Running Examples
 
