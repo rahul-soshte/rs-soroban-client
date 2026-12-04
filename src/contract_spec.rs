@@ -175,15 +175,34 @@ impl ContractSpec {
         // map. Sort only its private copy; preserve the public declaration order.
         for entry in &mut wire_entries {
             if let ScSpecEntry::UdtStructV0(s) = entry {
-                if !s.fields.iter().any(|f| f.name.as_slice() == b"0") {
-                    let mut fields = s.fields.to_vec();
-                    fields.sort_by(|a, b| a.name.cmp(&b.name));
-                    s.fields = fields
-                        .try_into()
-                        .map_err(|e: stellar_baselib::xdr::Error| {
-                            SpecError::InvalidSpec(e.to_string())
-                        })?;
+                if s.fields.iter().any(|f| f.name.as_slice() == b"0") {
+                    if !s
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .all(|(index, field)| field.name.as_slice() == index.to_string().as_bytes())
+                    {
+                        return Err(SpecError::InvalidSpec(format!(
+                            "tuple struct {} must number fields 0, 1, ... in order",
+                            s.name
+                        )));
+                    }
+                    continue;
                 }
+
+                let mut fields = s.fields.to_vec();
+                fields.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                if let Some(pair) = fields.windows(2).find(|pair| pair[0].name == pair[1].name) {
+                    return Err(SpecError::InvalidSpec(format!(
+                        "duplicate field {} in struct {}",
+                        pair[0].name, s.name
+                    )));
+                }
+                s.fields = fields
+                    .try_into()
+                    .map_err(|e: stellar_baselib::xdr::Error| {
+                        SpecError::InvalidSpec(e.to_string())
+                    })?;
             }
         }
         Ok(Self {
@@ -575,5 +594,68 @@ impl crate::Server {
     /// Fetch unverified SEP-47 declarations from a deployed contract.
     pub async fn get_contract_sep_claims(&self, contract_id: &str) -> Result<Vec<u32>, SpecError> {
         self.get_contract_metadata(contract_id).await?.sep_claims()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stellar_baselib::xdr::{ScMap, ScSpecTypeUdt, ScSpecUdtStructFieldV0, ScSpecUdtStructV0};
+
+    fn record(field_names: [&str; 2]) -> ScSpecEntry {
+        ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+            name: "Record".try_into().unwrap(),
+            fields: field_names
+                .into_iter()
+                .map(|name| ScSpecUdtStructFieldV0 {
+                    name: name.try_into().unwrap(),
+                    type_: ScSpecTypeDef::U32,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn rejects_duplicate_struct_field_names() {
+        for fields in [["amount", "amount"], ["0", "0"]] {
+            assert!(matches!(
+                ContractSpec::new(vec![record(fields)]),
+                Err(SpecError::InvalidSpec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_tuple_struct_field_order() {
+        assert!(ContractSpec::new(vec![record(["0", "1"])]).is_ok());
+        for fields in [["1", "0"], ["0", "2"], ["0", "amount"]] {
+            assert!(matches!(
+                ContractSpec::new(vec![record(fields)]),
+                Err(SpecError::InvalidSpec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn wire_validation_requires_a_one_to_one_struct_field_match() {
+        let ty = ScSpecTypeDef::Udt(ScSpecTypeUdt {
+            name: "Record".try_into().unwrap(),
+        });
+        let fields = [
+            (ScVal::Symbol("amount".try_into().unwrap()), ScVal::U32(7)),
+            (ScVal::Symbol("other".try_into().unwrap()), ScVal::U32(9)),
+        ];
+        let value = ScVal::Map(Some(ScMap::sorted_from_pairs(fields.into_iter()).unwrap()));
+        let validate = |fields| {
+            ContractSpec::new(vec![record(fields)])
+                .and_then(|spec| spec.check_wire_type(&value, &ty, 0))
+        };
+        assert!(validate(["other", "amount"]).is_ok());
+        assert!(validate(["amount", "missing"]).is_err());
+        assert!(validate(["amount", "amount"]).is_err());
     }
 }

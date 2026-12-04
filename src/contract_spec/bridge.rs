@@ -38,6 +38,7 @@ impl Bridge {
 #[derive(Clone)]
 struct Udt {
     position: usize,
+    wire_position: usize,
     bridge: Bridge,
 }
 
@@ -60,6 +61,12 @@ impl UdtIndex {
                         Entry::UdtErrorEnumV0(e) => e.name.as_slice(),
                         _ => return None,
                     };
+                    Some((position, name))
+                })
+                // The wire copy retains UDTs in entry order, including ones
+                // with names that are not valid UTF-8.
+                .enumerate()
+                .filter_map(|(wire_position, (position, name))| {
                     // The old lookup compared the original definition bytes
                     // against the UTF-8 (lossy if necessary) reference name.
                     std::str::from_utf8(name).ok()?;
@@ -67,6 +74,7 @@ impl UdtIndex {
                         name.into(),
                         Udt {
                             position,
+                            wire_position,
                             bridge: Bridge::Json,
                         },
                     ))
@@ -156,6 +164,15 @@ impl UdtIndex {
 impl ContractSpec {
     pub(super) fn udt(&self, name: &[u8]) -> Result<&Entry, SpecError> {
         Ok(&self.entries[self.udts.lookup(name)?.position])
+    }
+
+    pub(super) fn wire_udt(&self, name: &[u8]) -> Result<&Entry, SpecError> {
+        let udt = self.udts.lookup(name)?;
+        self.tools
+            .0
+            .as_ref()
+            .and_then(|entries| entries.get(udt.wire_position))
+            .ok_or_else(|| conversion("missing wire definition for UDT"))
     }
 
     #[inline]

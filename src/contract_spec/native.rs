@@ -309,7 +309,7 @@ impl ContractSpec {
                 })?;
                 values.validate().map_err(|e| conversion(e.to_string()))
             }
-            (T::Udt(t), value) => match self.udt(t.name.as_slice())? {
+            (T::Udt(t), value) => match self.wire_udt(t.name.as_slice())? {
                 ScSpecEntry::UdtEnumV0(t) => {
                     if matches!(value,ScVal::U32(code) if t.cases.iter().any(|c| c.value == *code))
                     {
@@ -338,15 +338,19 @@ impl ContractSpec {
                     let ScVal::Map(Some(values)) = value else {
                         return Err(mismatch());
                     };
-                    if values.len() != t.fields.len() {
+                    // The wire definition is already sorted and has unique
+                    // names. Match all keys before visiting any child values.
+                    if values.len() != t.fields.len()
+                        || !values.iter().zip(t.fields.iter()).all(|(entry, field)| {
+                            matches!(&entry.key, ScVal::Symbol(name) if name.as_slice() == field.name.as_slice())
+                        })
+                    {
                         return Err(mismatch());
                     }
-                    t.fields.iter().try_for_each(|f| {
-                        let entry = values.iter().find(|v| {
-                            matches!(&v.key, ScVal::Symbol(name) if name.as_slice() == f.name.as_slice())
-                        }).ok_or_else(mismatch)?;
-                        check(&entry.val, &f.type_)
-                    })?;
+                    values
+                        .iter()
+                        .zip(t.fields.iter())
+                        .try_for_each(|(entry, field)| check(&entry.val, &field.type_))?;
                     values.validate().map_err(|e| conversion(e.to_string()))
                 }
                 ScSpecEntry::UdtUnionV0(t) => {
