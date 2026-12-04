@@ -4,6 +4,7 @@ use crate::{error, soroban_rpc::*};
 use crate::{error::*, friendbot};
 use futures::TryFutureExt;
 use serde_json::json;
+use std::collections::hash_map::Entry;
 use std::option::Option;
 use std::time::Duration;
 use std::{collections::HashMap, str::FromStr};
@@ -13,14 +14,22 @@ use stellar_baselib::address::{Address, AddressTrait};
 use stellar_baselib::keypair::KeypairBehavior;
 use stellar_baselib::transaction::{Transaction, TransactionBehavior};
 use stellar_baselib::xdr::{
-    ContractDataDurability, ContractExecutable, ContractExecutableExternalRef, Hash,
-    LedgerEntryData, LedgerKey, LedgerKeyAccount, LedgerKeyContractCode, LedgerKeyContractData,
-    Limits, ScAddress, ScVal, WriteXdr,
+    AccountId, ContractDataDurability, ContractExecutable, ContractExecutableExternalRef,
+    FeeBumpTransactionInnerTx, Hash, LedgerEntryData, LedgerKey, LedgerKeyAccount,
+    LedgerKeyContractCode, LedgerKeyContractData, LedgerKeyData, Limits, Memo, MuxedAccount,
+    OperationBody, PublicKey, ScAddress, ScVal, String64, TransactionEnvelope, WriteXdr,
 };
 use tokio::time::{sleep, Instant};
 
 /// The default transaction submission timeout for RPC requests, in milliseconds.
 pub const SUBMIT_TRANSACTION_TIMEOUT: u32 = 60 * 1000;
+
+/// Options for submitting a transaction with [`Server::send_transaction_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SendTransactionOptions {
+    /// Skip the SEP-29 memo requirement check for this submission. Defaults to `false`.
+    pub skip_memo_required_check: bool,
+}
 
 // Muxed addresses are accepted as transfer arguments, never in storage keys.
 fn contains_muxed_address(value: &ScVal) -> bool {
@@ -582,15 +591,33 @@ impl Server {
     /// For Soroban, simulate and assemble the inner transaction first, sign it,
     /// then wrap it in a fee bump and sign with the fee payer before submitting.
     ///
+    /// Memo-less transactions with non-muxed payment or account-merge destinations
+    /// are checked with [`Server::check_memo_required`] before submission.
+    ///
     /// [sendTransaction]: https://developers.stellar.org/docs/data/rpc/api-reference/methods/sendTransaction
     ///
     pub async fn send_transaction(
         &self,
         transaction: impl TransactionEnvelopeSource,
     ) -> Result<SendTransactionResponse, Error> {
-        let transaction_xdr = transaction
+        self.send_transaction_with_options(transaction, SendTransactionOptions::default())
+            .await
+    }
+
+    /// Submit a transaction with per-call options. See [`Server::send_transaction`].
+    pub async fn send_transaction_with_options(
+        &self,
+        transaction: impl TransactionEnvelopeSource,
+        options: SendTransactionOptions,
+    ) -> Result<SendTransactionResponse, Error> {
+        let envelope = transaction
             .to_transaction_envelope()
-            .map_err(|_| Error::TransactionError)?
+            .map_err(|_| Error::TransactionError)?;
+        if !options.skip_memo_required_check {
+            self.check_envelope_memo_required(&envelope).await?;
+        }
+
+        let transaction_xdr = envelope
             .to_xdr_base64(Limits::none())
             .map_err(|_| Error::XdrError)?;
 
@@ -600,6 +627,106 @@ impl Server {
         );
         let response = self.client.post("sendTransaction", params).await?;
         handle_response(response)
+    }
+
+    /// Check a transaction for [SEP-29] memo requirements without submitting it.
+    ///
+    /// Accepts the same transaction types as [`Server::send_transaction`], including
+    /// fee bumps, for which the inner transaction is checked. No RPC lookup is made
+    /// if a memo is present or no payment, path payment, or account merge has a
+    /// non-muxed destination.
+    ///
+    /// Returns [`Error::AccountRequiresMemo`] for the first operation whose destination
+    /// requires a missing memo, or an error if the check cannot be completed.
+    ///
+    /// [SEP-29]: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md
+    pub async fn check_memo_required(
+        &self,
+        transaction: impl TransactionEnvelopeSource,
+    ) -> Result<(), Error> {
+        let envelope = transaction
+            .to_transaction_envelope()
+            .map_err(|_| Error::TransactionError)?;
+        self.check_envelope_memo_required(&envelope).await
+    }
+
+    async fn check_envelope_memo_required(
+        &self,
+        envelope: &TransactionEnvelope,
+    ) -> Result<(), Error> {
+        let (memo, operations) = match envelope {
+            TransactionEnvelope::TxV0(env) => (&env.tx.memo, &env.tx.operations),
+            TransactionEnvelope::Tx(env) => (&env.tx.memo, &env.tx.operations),
+            TransactionEnvelope::TxFeeBump(env) => {
+                let FeeBumpTransactionInnerTx::Tx(inner) = &env.tx.inner_tx;
+                (&inner.tx.memo, &inner.tx.operations)
+            }
+        };
+        if *memo != Memo::None {
+            return Ok(());
+        }
+
+        let data_name = String64::try_from(b"config.memo_required".to_vec())
+            .expect("SEP-29 data name fits in String64");
+        let mut operation_indices = HashMap::new();
+        let mut keys = Vec::new();
+        for (index, operation) in operations.iter().enumerate() {
+            let destination = match &operation.body {
+                OperationBody::Payment(op) => &op.destination,
+                OperationBody::PathPaymentStrictSend(op) => &op.destination,
+                OperationBody::PathPaymentStrictReceive(op) => &op.destination,
+                OperationBody::AccountMerge(destination) => destination,
+                _ => continue,
+            };
+            let MuxedAccount::Ed25519(public_key) = destination else {
+                continue;
+            };
+            let key = LedgerKey::Data(LedgerKeyData {
+                account_id: AccountId(PublicKey::PublicKeyTypeEd25519(public_key.clone())),
+                data_name: data_name.clone(),
+            });
+            if let Entry::Vacant(entry) = operation_indices.entry(key.clone()) {
+                entry.insert(index);
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        // An envelope has at most 100 operations, within the RPC limit of 200 keys.
+        let response = self.get_ledger_entries(keys).await?;
+        let mut first_required = None;
+        for entry in response.entries.unwrap_or_default() {
+            let key = entry.try_to_key()?;
+            let Some(index) = operation_indices.remove(&key) else {
+                return Err(Error::XdrError);
+            };
+            let LedgerKey::Data(key) = key else {
+                return Err(Error::XdrError);
+            };
+            let LedgerEntryData::Data(data) = entry.try_to_data()? else {
+                return Err(Error::XdrError);
+            };
+            if data.account_id != key.account_id || data.data_name != key.data_name {
+                return Err(Error::XdrError);
+            }
+            if AsRef::<[u8]>::as_ref(&data.data_value) == b"1"
+                && first_required
+                    .as_ref()
+                    .is_none_or(|(first_index, _)| index < *first_index)
+            {
+                first_required = Some((index, data.account_id));
+            }
+        }
+
+        if let Some((operation_index, account_id)) = first_required {
+            return Err(Error::AccountRequiresMemo {
+                account_id: account_id.to_string(),
+                operation_index,
+            });
+        }
+        Ok(())
     }
 
     /// # Call to RPC method [simulateTransaction]

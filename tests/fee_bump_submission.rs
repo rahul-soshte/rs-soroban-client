@@ -26,6 +26,8 @@ fn signed_transactions() -> (Transaction, FeeBumpTransaction) {
     let mut account = Account::new(&source.public_key(), "42").unwrap();
     let mut inner = TransactionBuilder::new(&mut account, Networks::testnet(), None)
         .fee(100_u32)
+        // Keep these envelope round-trip tests focused on submission.
+        .add_memo("test payment")
         .add_operation(
             Operation::new()
                 .payment(&payer.public_key(), &Asset::native(), 1)

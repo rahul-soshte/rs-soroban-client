@@ -85,6 +85,8 @@ use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 
+mod sep29;
+
 #[test]
 fn server_new() {
     let s1 = Server::new("https://rpc", Default::default());

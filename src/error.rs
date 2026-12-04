@@ -46,6 +46,16 @@ pub enum Error {
     /// Error for general transaction failures
     #[error("TransactionError")]
     TransactionError,
+    /// A SEP-29 destination requires a memo on the transaction.
+    #[error(
+        "Destination {account_id} at operation index {operation_index} requires a transaction memo"
+    )]
+    AccountRequiresMemo {
+        /// The destination's Stellar account address.
+        account_id: String,
+        /// The zero-based index of the first operation paying this destination.
+        operation_index: usize,
+    },
     /// Error for invalid Soroban transactions
     #[error("InvalidSorobanTransaction")]
     InvalidSorobanTransaction,

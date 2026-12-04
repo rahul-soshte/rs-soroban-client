@@ -44,12 +44,22 @@ pub struct LedgerEntryResult {
 impl LedgerEntryResult {
     /// The key of the ledger entry
     pub fn to_key(&self) -> LedgerKey {
-        LedgerKey::from_xdr_base64(&self.key, Limits::none()).expect("Invalid LedgerKey from RPC")
+        self.try_to_key().expect("Invalid LedgerKey from RPC")
     }
     /// The current value of the given ledger entry
     pub fn to_data(&self) -> LedgerEntryData {
-        LedgerEntryData::from_xdr_base64(&self.xdr, Limits::none())
+        self.try_to_data()
             .expect("Invalid LedgerEntryData from RPC")
+    }
+
+    pub(crate) fn try_to_key(&self) -> Result<LedgerKey, crate::error::Error> {
+        LedgerKey::from_xdr_base64(&self.key, Limits::none())
+            .map_err(|_| crate::error::Error::XdrError)
+    }
+
+    pub(crate) fn try_to_data(&self) -> Result<LedgerEntryData, crate::error::Error> {
+        LedgerEntryData::from_xdr_base64(&self.xdr, Limits::none())
+            .map_err(|_| crate::error::Error::XdrError)
     }
     /// The extension of the ledger entry
     pub fn to_ext(&self) -> Option<LedgerEntryExt> {
