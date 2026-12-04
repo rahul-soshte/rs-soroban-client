@@ -13,6 +13,7 @@ use stellar_baselib::xdr::{
     ScSpecUdtUnionCaseV0, ScVal,
 };
 
+mod bridge;
 mod events;
 mod native;
 
@@ -120,6 +121,7 @@ impl ContractMetadata {
 pub struct ContractSpec {
     entries: Vec<ScSpecEntry>,
     tools: soroban_spec_tools::Spec,
+    udts: bridge::UdtIndex,
 }
 
 impl ContractSpec {
@@ -150,15 +152,15 @@ impl ContractSpec {
         let mut names = std::collections::HashSet::new();
         for entry in &entries {
             // Function, type and event namespaces need not be disjoint.
-            let key = match entry {
-                ScSpecEntry::FunctionV0(x) => (0, x.name.to_utf8_string_lossy()),
-                ScSpecEntry::EventV0(x) => (1, x.name.to_utf8_string_lossy()),
-                ScSpecEntry::UdtStructV0(x) => (2, x.name.to_utf8_string_lossy()),
-                ScSpecEntry::UdtUnionV0(x) => (2, x.name.to_utf8_string_lossy()),
-                ScSpecEntry::UdtEnumV0(x) => (2, x.name.to_utf8_string_lossy()),
-                ScSpecEntry::UdtErrorEnumV0(x) => (2, x.name.to_utf8_string_lossy()),
+            let (namespace, name) = match entry {
+                ScSpecEntry::FunctionV0(x) => (0, x.name.as_slice()),
+                ScSpecEntry::EventV0(x) => (1, x.name.as_slice()),
+                ScSpecEntry::UdtStructV0(x) => (2, x.name.as_slice()),
+                ScSpecEntry::UdtUnionV0(x) => (2, x.name.as_slice()),
+                ScSpecEntry::UdtEnumV0(x) => (2, x.name.as_slice()),
+                ScSpecEntry::UdtErrorEnumV0(x) => (2, x.name.as_slice()),
             };
-            if !names.insert(key) {
+            if !names.insert((namespace, String::from_utf8_lossy(name))) {
                 return Err(SpecError::InvalidSpec("duplicate interface entry".into()));
             }
         }
@@ -185,8 +187,10 @@ impl ContractSpec {
             }
         }
         Ok(Self {
+            udts: bridge::UdtIndex::new(&entries),
             entries,
-            tools: soroban_spec_tools::Spec::new(&wire_entries),
+            // The wire entries are already owned; Spec::new would clone them.
+            tools: soroban_spec_tools::Spec(Some(wire_entries)),
         })
     }
 
@@ -202,19 +206,6 @@ impl ContractSpec {
             .find_map(|e| match e {
                 ScSpecEntry::FunctionV0(f) if f.name.as_slice() == name.as_bytes() => Some(f),
                 _ => None,
-            })
-            .ok_or_else(|| SpecError::MissingEntry(name.into()))
-    }
-
-    fn udt(&self, name: &str) -> Result<&ScSpecEntry, SpecError> {
-        self.entries
-            .iter()
-            .find(|e| match e {
-                ScSpecEntry::UdtStructV0(s) => s.name.as_slice() == name.as_bytes(),
-                ScSpecEntry::UdtUnionV0(s) => s.name.as_slice() == name.as_bytes(),
-                ScSpecEntry::UdtEnumV0(s) => s.name.as_slice() == name.as_bytes(),
-                ScSpecEntry::UdtErrorEnumV0(s) => s.name.as_slice() == name.as_bytes(),
-                _ => false,
             })
             .ok_or_else(|| SpecError::MissingEntry(name.into()))
     }
@@ -439,7 +430,7 @@ impl ContractSpec {
                     Ok(Value::String(hex::encode(bytes)))
                 }
             }
-            T::Udt(reference) => match self.udt(&reference.name.to_utf8_string_lossy())? {
+            T::Udt(reference) => match self.udt(reference.name.as_slice())? {
                 ScSpecEntry::UdtStructV0(s) => {
                     if s.fields.first().is_some_and(|f| f.name.as_slice() == b"0") {
                         // Serde represents a single-field tuple struct as a

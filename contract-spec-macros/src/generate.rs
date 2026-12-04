@@ -286,31 +286,54 @@ impl Generator<'_> {
         }
     }
 
-    fn validate_type(&self, t: &T, stack: &mut BTreeSet<String>, depth: usize) -> Result<()> {
+    fn validate_type(
+        &self,
+        t: &T,
+        stack: &mut BTreeSet<String>,
+        validated: &mut BTreeMap<String, usize>,
+        depth: usize,
+    ) -> Result<usize> {
         if depth > 100 {
             return Err("spec nesting exceeds 100".into());
         }
-        match t {
-            T::Udt(t) => {
-                let name = text(t.name.as_slice())?;
-                let (entry, _) = self
-                    .types
-                    .get(&name)
-                    .ok_or_else(|| format!("unknown UDT {name:?}"))?;
-                if !stack.insert(name.clone()) {
-                    return Err(format!(
-                        "recursive UDT {name:?} is not supported by this generator"
-                    ));
+        if let T::Udt(t) = t {
+            let name = text(t.name.as_slice())?;
+            if let Some(&height) = validated.get(&name) {
+                if depth + height > 100 {
+                    return Err("spec nesting exceeds 100".into());
                 }
-                for t in entry_types(entry) {
-                    self.validate_type(t, stack, depth + 1)?
-                }
-                stack.remove(&name);
+                return Ok(height);
             }
-            T::Option(t) => self.validate_type(&t.value_type, stack, depth + 1)?,
+            let (entry, _) = self
+                .types
+                .get(&name)
+                .ok_or_else(|| format!("unknown UDT {name:?}"))?;
+            if !stack.insert(name.clone()) {
+                return Err(format!(
+                    "recursive UDT {name:?} is not supported by this generator"
+                ));
+            }
+            let mut height = 0;
+            for child in entry_types(entry) {
+                height = height.max(1 + self.validate_type(child, stack, validated, depth + 1)?);
+            }
+            stack.remove(&name);
+            // Cache the height, since the same UDT may be reached again
+            // with a smaller remaining nesting budget.
+            validated.insert(name, height);
+            return Ok(height);
+        }
+
+        let mut height = 0;
+        let mut validate = |child: &T| {
+            height = height.max(1 + self.validate_type(child, stack, validated, depth + 1)?);
+            Ok::<_, String>(())
+        };
+        match t {
+            T::Option(t) => validate(&t.value_type)?,
             T::Result(t) => {
-                self.validate_type(&t.ok_type, stack, depth + 1)?;
-                self.validate_type(&t.error_type, stack, depth + 1)?;
+                validate(&t.ok_type)?;
+                validate(&t.error_type)?;
                 let error_type = match t.error_type.as_ref() {
                     T::Error => true,
                     T::Udt(t) => self
@@ -323,19 +346,19 @@ impl Generator<'_> {
                     return Err("Result error type must be Error or a declared error enum".into());
                 }
             }
-            T::Vec(t) => self.validate_type(&t.element_type, stack, depth + 1)?,
+            T::Vec(t) => validate(&t.element_type)?,
             T::Map(t) => {
-                self.validate_type(&t.key_type, stack, depth + 1)?;
-                self.validate_type(&t.value_type, stack, depth + 1)?;
+                validate(&t.key_type)?;
+                validate(&t.value_type)?;
             }
             T::Tuple(t) => {
                 for t in t.value_types.iter() {
-                    self.validate_type(t, stack, depth + 1)?
+                    validate(t)?;
                 }
             }
             _ => (),
         }
-        Ok(())
+        Ok(height)
     }
 }
 
@@ -383,9 +406,11 @@ pub(super) fn module(entries: &[Entry], _sdk: &TokenStream) -> Result<TokenStrea
         }
     }
     let g = Generator { types };
+    let mut stack = BTreeSet::new();
+    let mut validated = BTreeMap::new();
     for e in entries {
         for t in entry_types(e) {
-            g.validate_type(t, &mut BTreeSet::new(), 0)?
+            g.validate_type(t, &mut stack, &mut validated, 0)?;
         }
     }
     let data = g
@@ -623,6 +648,47 @@ mod tests {
         assert!(generate(&[structure("A", vec![("value", udt("A"))])])
             .unwrap_err()
             .contains("recursive UDT"));
+    }
+
+    #[test]
+    fn generates_bindings_with_shared_udts() {
+        let mut entries = Vec::new();
+        for level in 0..48 {
+            let next = udt(&format!("Record{}", level + 1));
+            let children = T::Vec(Box::new(ScSpecTypeVec {
+                element_type: Box::new(next.clone()),
+            }));
+            entries.push(structure(
+                &format!("Record{level}"),
+                vec![("next", next), ("children", children)],
+            ));
+        }
+        entries.push(structure("Record48", vec![("value", T::U32)]));
+        assert!(generate(&entries).is_ok());
+    }
+
+    #[test]
+    fn rechecks_nesting_budget_for_previously_validated_udts() {
+        let nested = |wrappers| {
+            (0..wrappers).fold(udt("Leaf"), |ty, _| {
+                T::Option(Box::new(ScSpecTypeOption {
+                    value_type: Box::new(ty),
+                }))
+            })
+        };
+        let generate_with_depth = |wrappers| {
+            generate(&[
+                structure("Leaf", vec![("value", T::U32)]),
+                structure(
+                    "Root",
+                    vec![("shallow", udt("Leaf")), ("deep", nested(wrappers))],
+                ),
+            ])
+        };
+        assert!(generate_with_depth(99).is_ok());
+        assert!(generate_with_depth(100)
+            .unwrap_err()
+            .contains("spec nesting exceeds 100"));
     }
 
     #[test]

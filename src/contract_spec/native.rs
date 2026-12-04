@@ -1,11 +1,7 @@
 //! Preserve wide integers, native maps, results, errors and explicit ScVal tags at the Serde boundary.
 //! Other subtrees are delegated to upstream JSON conversion.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    num::ParseIntError,
-    str::FromStr,
-};
+use std::{collections::BTreeMap, num::ParseIntError, str::FromStr};
 
 use ethnum::{I256, U256};
 use serde::{de::DeserializeOwned, Serialize};
@@ -313,7 +309,7 @@ impl ContractSpec {
                 })?;
                 values.validate().map_err(|e| conversion(e.to_string()))
             }
-            (T::Udt(t), value) => match self.udt(&t.name.to_utf8_string_lossy())? {
+            (T::Udt(t), value) => match self.udt(t.name.as_slice())? {
                 ScSpecEntry::UdtEnumV0(t) => {
                     if matches!(value,ScVal::U32(code) if t.cases.iter().any(|c| c.value == *code))
                     {
@@ -422,68 +418,6 @@ impl ContractSpec {
         }
     }
 
-    fn needs_native_bridge(
-        &self,
-        ty: &T,
-        seen: &mut HashSet<String>,
-        depth: usize,
-    ) -> Result<bool, SpecError> {
-        nesting(depth)?;
-        Ok(match ty {
-            T::I128
-            | T::U128
-            | T::I256
-            | T::U256
-            | T::Map(_)
-            | T::Error
-            | T::Result(_)
-            | T::Val => true,
-            T::Option(t) => self.needs_native_bridge(&t.value_type, seen, depth + 1)?,
-            T::Vec(t) => self.needs_native_bridge(&t.element_type, seen, depth + 1)?,
-            T::Tuple(t) => {
-                let mut found = t.value_types.is_empty();
-                for t in t.value_types.iter() {
-                    found |= self.needs_native_bridge(t, seen, depth + 1)?;
-                }
-                found
-            }
-            T::Udt(t) => {
-                let name = t.name.to_utf8_string_lossy();
-                if !seen.insert(name.clone()) {
-                    return Ok(false);
-                }
-                let found = match self.udt(&name)? {
-                    ScSpecEntry::UdtStructV0(s) => {
-                        let mut found = false;
-                        for f in s.fields.iter() {
-                            found |= self.needs_native_bridge(&f.type_, seen, depth + 1)?;
-                        }
-                        found
-                    }
-                    ScSpecEntry::UdtUnionV0(u) => {
-                        let mut found = false;
-                        for c in u.cases.iter() {
-                            if let ScSpecUdtUnionCaseV0::TupleV0(c) = c {
-                                // Upstream treats a zero-field tuple case as
-                                // a missing payload. Keep its empty tuple tag.
-                                found |= c.type_.is_empty();
-                                for t in c.type_.iter() {
-                                    found |= self.needs_native_bridge(t, seen, depth + 1)?;
-                                }
-                            }
-                        }
-                        found
-                    }
-                    ScSpecEntry::UdtErrorEnumV0(_) => true,
-                    _ => false,
-                };
-                seen.remove(&name);
-                found
-            }
-            _ => false,
-        })
-    }
-
     pub(super) fn encode_native(
         &self,
         value: Value,
@@ -491,7 +425,8 @@ impl ContractSpec {
         depth: usize,
     ) -> Result<ScVal, SpecError> {
         nesting(depth)?;
-        if !self.needs_native_bridge(ty, &mut HashSet::new(), 0)? {
+        let (native, udt) = self.bridge(ty)?;
+        if !native {
             return self.encode_json(to_json(value, depth)?, ty);
         }
         let encode = |v, t: &T| self.encode_native(v, t, depth + 1);
@@ -607,7 +542,7 @@ impl ContractSpec {
                     .map(|(v, t)| encode(v, t))
                     .collect::<Result<_, _>>()?,
             ),
-            T::Udt(t) => match self.udt(&t.name.to_utf8_string_lossy())? {
+            T::Udt(_) => match udt.expect("bridge resolves UDT references") {
                 ScSpecEntry::UdtErrorEnumV0(e) => {
                     let Value::String(name) = value else {
                         return Err(conversion("expected a declared error variant name"));
@@ -708,7 +643,8 @@ impl ContractSpec {
         depth: usize,
     ) -> Result<Value, SpecError> {
         nesting(depth)?;
-        if !self.needs_native_bridge(ty, &mut HashSet::new(), 0)? {
+        let (native, udt) = self.bridge(ty)?;
+        if !native {
             return self.restore_options(from_json(self.decode_json(value, ty)?)?, ty, depth);
         }
         let decode = |v, t: &T| self.decode_native(v, t, depth + 1);
@@ -790,7 +726,7 @@ impl ContractSpec {
                     .map(|(v, t)| decode(v, t))
                     .collect::<Result<_, _>>()?,
             )),
-            T::Udt(t) => match self.udt(&t.name.to_utf8_string_lossy())? {
+            T::Udt(_) => match udt.expect("bridge resolves UDT references") {
                 ScSpecEntry::UdtErrorEnumV0(e) => {
                     let ScVal::Error(ScError::Contract(code)) = value else {
                         return Err(conversion("expected a contract error value"));
@@ -884,10 +820,7 @@ impl ContractSpec {
                 return self.encode_json(json, ty);
             }
             if let T::Udt(t) = ty {
-                if matches!(
-                    self.udt(&t.name.to_utf8_string_lossy())?,
-                    ScSpecEntry::UdtEnumV0(_)
-                ) {
+                if matches!(self.udt(t.name.as_slice())?, ScSpecEntry::UdtEnumV0(_)) {
                     if let Ok(number) = text.parse::<u32>() {
                         return self.encode_json(serde_json::Value::from(number), ty);
                     }
@@ -927,7 +860,7 @@ impl ContractSpec {
                     .map(|(v, t)| restore(v, t))
                     .collect::<Result<_, _>>()?,
             )),
-            T::Udt(t) => match self.udt(&t.name.to_utf8_string_lossy())? {
+            T::Udt(t) => match self.udt(t.name.as_slice())? {
                 ScSpecEntry::UdtStructV0(s) => {
                     if s.fields.first().is_some_and(|f| f.name.as_slice() == b"0") {
                         if s.fields.len() == 1 {

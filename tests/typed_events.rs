@@ -3,7 +3,7 @@ mod support;
 
 use serde::{Deserialize, Serialize};
 use soroban_client::{
-    contract_spec::{ContractSpec, EventDecodeError, U256},
+    contract_spec::{ContractSpec, EventDecodeError, SpecError, U256},
     soroban_rpc::EventResponse,
     xdr::*,
 };
@@ -87,6 +87,123 @@ fn single(name: &str, ty: ScSpecTypeDef) -> ScSpecEventV0 {
         &[("value", ty, ScSpecEventParamLocationV0::Data)],
         ScSpecEventDataFormat::SingleValue,
     )
+}
+
+fn structure(name: &str, fields: &[(&str, ScSpecTypeDef)]) -> ScSpecEntry {
+    ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+        name: name.try_into().unwrap(),
+        fields: fields
+            .iter()
+            .map(|(name, ty)| ScSpecUdtStructFieldV0 {
+                name: (*name).try_into().unwrap(),
+                type_: ty.clone(),
+                doc: Default::default(),
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
+        ..Default::default()
+    })
+}
+
+fn option(ty: ScSpecTypeDef) -> ScSpecTypeDef {
+    ScSpecTypeDef::Option(Box::new(ScSpecTypeOption {
+        value_type: Box::new(ty),
+    }))
+}
+
+#[test]
+fn shared_udts_under_an_absent_option_are_not_expanded() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Changed {
+        value: Option<u32>,
+    }
+
+    let mut entries = Vec::new();
+    for level in 0..64 {
+        let next = udt(&format!("Record{}", level + 1));
+        entries.push(structure(
+            &format!("Record{level}"),
+            &[("left", next.clone()), ("right", next)],
+        ));
+    }
+    entries.push(structure("Record64", &[("value", ScSpecTypeDef::U32)]));
+    let ty = option(udt("Record0"));
+    entries.push(ScSpecEntry::EventV0(single("Changed", ty.clone())));
+    let spec = ContractSpec::new(entries).unwrap();
+    let none = None::<u32>;
+    assert_eq!(spec.encode(&none, &ty).unwrap(), ScVal::Void);
+    assert_eq!(spec.decode::<Option<u32>>(&ScVal::Void, &ty).unwrap(), none);
+    let raw = event(vec![symbol("changed")], ScVal::Void);
+    assert_eq!(spec.decode_event::<Changed>(&raw).unwrap().value, none);
+}
+
+#[test]
+fn recursive_udts_can_round_trip_through_either_bridge() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Outer<T> {
+        inner: Inner<T>,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Inner<T> {
+        children: Vec<Outer<T>>,
+        value: T,
+    }
+
+    fn round_trip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        ty: ScSpecTypeDef,
+        value: T,
+    ) {
+        let spec = ContractSpec::new(vec![
+            structure("Outer", &[("inner", udt("Inner"))]),
+            structure(
+                "Inner",
+                &[
+                    (
+                        "children",
+                        ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+                            element_type: Box::new(udt("Outer")),
+                        })),
+                    ),
+                    ("value", ty),
+                ],
+            ),
+        ])
+        .unwrap();
+        let value = Outer {
+            inner: Inner {
+                children: vec![],
+                value,
+            },
+        };
+        let ty = udt("Outer");
+        let wire = spec.encode(&value, &ty).unwrap();
+        assert_eq!(spec.decode::<Outer<T>>(&wire, &ty).unwrap(), value);
+    }
+
+    round_trip(ScSpecTypeDef::U32, 7u32);
+    round_trip(ScSpecTypeDef::U128, u128::MAX);
+}
+
+#[test]
+fn missing_udt_diagnostic_is_kept_alongside_native_requirements() {
+    let spec = ContractSpec::new(vec![
+        structure("Outer", &[("inner", udt("Inner"))]),
+        structure(
+            "Inner",
+            &[("wide", ScSpecTypeDef::U128), ("field", udt("Missing"))],
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        spec.encode(&7u32, &ScSpecTypeDef::U32).unwrap(),
+        ScVal::U32(7)
+    );
+    assert!(matches!(
+        spec.decode::<Option<u32>>(&ScVal::Void, &option(udt("Outer"))),
+        Err(SpecError::MissingEntry(name)) if name == "Missing"
+    ));
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
