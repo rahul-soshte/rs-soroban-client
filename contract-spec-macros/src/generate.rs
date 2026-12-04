@@ -134,7 +134,7 @@ impl Generator<'_> {
         Ok(quote!(#(#fields,)*))
     }
 
-    fn data_type(&self, e: &Entry, id: &Ident) -> Result<TokenStream> {
+    fn data_type(&self, e: &Entry, id: &Ident, empty_tuple: bool) -> Result<TokenStream> {
         let derives = derive();
         Ok(match e {
             Entry::UdtStructV0(s) => {
@@ -142,7 +142,7 @@ impl Generator<'_> {
                 let numeric = s.fields.iter().any(|f| {
                     f.name.as_slice().iter().all(u8::is_ascii_digit) && !f.name.is_empty()
                 });
-                if numeric {
+                if empty_tuple || numeric {
                     if !s
                         .fields
                         .iter()
@@ -384,7 +384,11 @@ fn entry_types(e: &Entry) -> Vec<&T> {
     }
 }
 
-pub(super) fn module(entries: &[Entry], _sdk: &TokenStream) -> Result<TokenStream> {
+pub(super) fn module(
+    entries: &[Entry],
+    _sdk: &TokenStream,
+    empty_tuple_structs: &BTreeSet<String>,
+) -> Result<TokenStream> {
     if entries.is_empty() {
         return Err("contract interface is empty".into());
     }
@@ -406,6 +410,17 @@ pub(super) fn module(entries: &[Entry], _sdk: &TokenStream) -> Result<TokenStrea
         }
     }
     let g = Generator { types };
+    for name in empty_tuple_structs {
+        match g.types.get(name) {
+            Some((Entry::UdtStructV0(s), _)) if s.fields.is_empty() => (),
+            Some(_) => {
+                return Err(format!(
+                    "empty_tuple_structs: {name:?} is not a fieldless struct"
+                ));
+            }
+            None => return Err(format!("empty_tuple_structs: unknown type {name:?}")),
+        }
+    }
     let mut stack = BTreeSet::new();
     let mut validated = BTreeMap::new();
     for e in entries {
@@ -415,8 +430,8 @@ pub(super) fn module(entries: &[Entry], _sdk: &TokenStream) -> Result<TokenStrea
     }
     let data = g
         .types
-        .values()
-        .map(|(e, id)| g.data_type(e, id))
+        .iter()
+        .map(|(name, (e, id))| g.data_type(e, id, empty_tuple_structs.contains(name)))
         .collect::<Result<Vec<_>>>()?;
     let mut methods = Vec::new();
     let mut method_names = BTreeSet::new();
@@ -602,7 +617,20 @@ mod tests {
         })
     }
     fn generate(entries: &[Entry]) -> Result<TokenStream> {
-        module(entries, &quote!(::renamed_sdk))
+        module(entries, &quote!(::renamed_sdk), &BTreeSet::new())
+    }
+
+    #[test]
+    fn rejects_empty_tuple_overrides_for_unknown_and_nonempty_types() {
+        let entries = [structure("Record", vec![("value", T::U32)])];
+        for (name, reason) in [
+            ("Missing", "unknown type"),
+            ("Record", "not a fieldless struct"),
+        ] {
+            let overrides = BTreeSet::from([name.to_owned()]);
+            let error = module(&entries, &quote!(::renamed_sdk), &overrides).unwrap_err();
+            assert!(error.contains("empty_tuple_structs") && error.contains(reason));
+        }
     }
 
     #[test]

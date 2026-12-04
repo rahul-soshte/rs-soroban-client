@@ -352,6 +352,87 @@ fn tuple_structs_and_nested_large_values() {
     assert_eq!(spec.decode::<Pair>(&wire, &udt("Pair")).unwrap(), value);
 }
 
+fn fieldless_struct_spec(name: &str) -> ContractSpec {
+    // The Rust SDK emits an empty field list for both `struct Empty {}`
+    // and `struct Empty();`, despite their different wire representations.
+    ContractSpec::new(vec![
+        ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+            name: name.try_into().unwrap(),
+            ..Default::default()
+        }),
+        function("read", &[], udt(name)),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn sdk_empty_named_struct_round_trips_as_map() {
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    struct EmptyNamed {}
+
+    let spec = fieldless_struct_spec("EmptyNamed");
+    let raw = ScVal::Map(Some(Default::default()));
+    assert_eq!(
+        spec.encode(&EmptyNamed {}, &udt("EmptyNamed")).unwrap(),
+        raw
+    );
+    assert_eq!(
+        spec.decode_result::<EmptyNamed>("read", &raw).unwrap(),
+        EmptyNamed {}
+    );
+}
+
+#[test]
+fn sdk_empty_tuple_struct_decodes_from_vector() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct EmptyTuple();
+
+    let spec = fieldless_struct_spec("EmptyTuple");
+    let raw = ScVal::Vec(Some(Default::default()));
+    assert_eq!(
+        spec.decode_result::<EmptyTuple>("read", &raw)
+            .expect("the SDK encodes an empty tuple struct as an empty vector"),
+        EmptyTuple()
+    );
+    for raw in [
+        ScVal::Void,
+        ScVal::Vec(None),
+        ScVal::Vec(Some(vec![ScVal::U32(1)].try_into().unwrap())),
+    ] {
+        assert!(spec.decode_result::<EmptyTuple>("read", &raw).is_err());
+    }
+}
+
+#[test]
+fn sdk_empty_tuple_struct_encodes_as_vector() {
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    struct EmptyTuple();
+
+    let spec = fieldless_struct_spec("EmptyTuple");
+    let ty = udt("EmptyTuple");
+    let empty_vector = ScVal::Vec(Some(Default::default()));
+    assert_eq!(
+        spec.encode(&EmptyTuple(), &ty)
+            .expect("the SDK encodes an empty tuple struct as an empty vector"),
+        empty_vector
+    );
+    assert!(spec.encode(&(), &ty).is_err());
+
+    let vector_type = ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+        element_type: Box::new(ty),
+    }));
+    let value = vec![EmptyTuple()];
+    let wire = spec.encode(&value, &vector_type).unwrap();
+    assert_eq!(
+        wire,
+        ScVal::Vec(Some(vec![empty_vector].try_into().unwrap()))
+    );
+    assert_eq!(
+        spec.decode::<Vec<EmptyTuple>>(&wire, &vector_type).unwrap(),
+        value
+    );
+}
+
 #[test]
 fn rejects_duplicate_spec_sections_and_muxed_plain_addresses() {
     let data: Vec<u8> = entries()

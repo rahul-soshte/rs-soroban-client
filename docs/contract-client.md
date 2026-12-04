@@ -72,6 +72,26 @@ uses that address. Await it just like `Client::new`, which is still available
 when you choose the ID at runtime. Both check the deployed interface against
 the local artifact.
 
+### Generate a fieldless tuple struct
+
+SEP-48 does not distinguish an empty named struct (`struct Empty {}`) from an
+empty tuple struct (`struct Empty();`). Bindings default to the named struct,
+which encodes as an empty map. If the contract uses an empty vector, list the
+type's original spec name in `empty_tuple_structs`:
+
+```rust,ignore
+soroban_client::contract_bindings! {
+    pub mod example {
+        wasm = "example.wasm",
+        empty_tuple_structs = ["EmptyTuple"],
+    }
+}
+```
+
+The override applies to that type wherever it appears in the bindings. The
+spec cannot verify the chosen layout, so use the contract's source or other
+interface documentation to choose it.
+
 ## Discover the interface at runtime
 
 To use only the dynamic client, enable `contract-spec` instead of

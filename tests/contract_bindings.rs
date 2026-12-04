@@ -570,6 +570,34 @@ fn generated_keywords_newtypes_empty_structs_and_union_shapes_round_trip() {
         edge::types::Cases
     );
 }
+#[test]
+fn generated_fieldless_struct_can_use_tuple_layout() {
+    soroban_client::contract_bindings! {
+        mod positional {
+            spec = "tests/fixtures/bindings-edge-cases.xdr",
+            empty_tuple_structs = ["Empty"],
+        }
+    }
+
+    let spec = positional::spec().unwrap();
+    assert_eq!(spec.entries(), edge::spec().unwrap().entries());
+    let ty = support::udt("Empty");
+    let vector = ScVal::Vec(Some(Default::default()));
+    assert_eq!(
+        spec.encode(&positional::types::Empty(), &ty).unwrap(),
+        vector
+    );
+    assert_eq!(
+        spec.decode::<positional::types::Empty>(&vector, &ty)
+            .unwrap(),
+        positional::types::Empty()
+    );
+    assert_eq!(
+        spec.encode(&edge::types::Empty {}, &ty).unwrap(),
+        ScVal::Map(Some(Default::default()))
+    );
+}
+
 #[tokio::test]
 async fn generated_methods_infer_success_and_error_types() {
     let (server, mock) = rpc(ScVal::U32(5), WASM).await;

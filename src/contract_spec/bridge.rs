@@ -100,7 +100,10 @@ impl UdtIndex {
                 Entry::UdtStructV0(s) => s
                     .fields
                     .iter()
-                    .try_fold(false, |native, f| Ok(native | field(&f.type_)?)),
+                    // Fieldless specs don't distinguish maps from vectors.
+                    .try_fold(s.fields.is_empty(), |native, f| {
+                        Ok(native | field(&f.type_)?)
+                    }),
                 Entry::UdtUnionV0(u) => u.cases.iter().try_fold(false, |native, case| match case {
                     Case::VoidV0(_) => Ok(native),
                     // The JSON bridge loses the tag on zero-field tuple cases.

@@ -326,6 +326,11 @@ impl ContractSpec {
                         Err(mismatch())
                     }
                 }
+                ScSpecEntry::UdtStructV0(t) if t.fields.is_empty() => match value {
+                    ScVal::Map(Some(values)) if values.is_empty() => Ok(()),
+                    ScVal::Vec(Some(values)) if values.is_empty() => Ok(()),
+                    _ => Err(mismatch()),
+                },
                 ScSpecEntry::UdtStructV0(t)
                     if t.fields.first().is_some_and(|f| f.name.as_slice() == b"0") =>
                 {
@@ -558,6 +563,15 @@ impl ContractSpec {
                         .ok_or_else(|| conversion("unknown error enum variant"))?;
                     Ok(ScVal::Error(ScError::Contract(case.value)))
                 }
+                ScSpecEntry::UdtStructV0(s) if s.fields.is_empty() => match value {
+                    Value::Map(values) if values.is_empty() => {
+                        Ok(ScVal::Map(Some(Default::default())))
+                    }
+                    Value::Seq(values) if values.is_empty() => {
+                        Ok(ScVal::Vec(Some(Default::default())))
+                    }
+                    _ => Err(conversion("expected an empty named or tuple struct")),
+                },
                 ScSpecEntry::UdtStructV0(s) => {
                     if s.fields.first().is_some_and(|f| f.name.as_slice() == b"0") {
                         let values = if s.fields.len() == 1 {
@@ -742,6 +756,11 @@ impl ContractSpec {
                         .ok_or_else(|| conversion("unknown error enum code"))?;
                     Ok(Value::String(case.name.to_utf8_string_lossy().into()))
                 }
+                ScSpecEntry::UdtStructV0(s) if s.fields.is_empty() => match value {
+                    ScVal::Map(Some(values)) if values.is_empty() => Ok(Value::Map(Vec::new())),
+                    ScVal::Vec(Some(values)) if values.is_empty() => Ok(Value::Seq(Vec::new())),
+                    _ => Err(conversion("expected an empty struct map or vector")),
+                },
                 ScSpecEntry::UdtStructV0(s) => {
                     if s.fields.first().is_some_and(|f| f.name.as_slice() == b"0") {
                         let mut values = vector(value, Some(s.fields.len()))?

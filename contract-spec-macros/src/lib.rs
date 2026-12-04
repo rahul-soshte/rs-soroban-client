@@ -3,7 +3,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 use stellar_xdr::{Limits, WriteXdr};
 use syn::{
     parse::{Parse, ParseStream},
@@ -19,6 +19,7 @@ struct Input {
     source: LitStr,
     wasm: bool,
     contract_id: Option<LitStr>,
+    empty_tuple_structs: BTreeSet<String>,
 }
 
 impl Parse for Input {
@@ -31,10 +32,10 @@ impl Parse for Input {
         syn::braced!(content in input);
         let mut source = None;
         let mut contract_id = None;
+        let mut empty_tuple_structs = None;
         while !content.is_empty() {
             let key: Ident = content.parse()?;
             content.parse::<Token![=]>()?;
-            let value: LitStr = content.parse()?;
             match key.to_string().as_str() {
                 "wasm" | "spec" => {
                     if source.is_some() {
@@ -43,17 +44,35 @@ impl Parse for Input {
                             "provide exactly one of `wasm` or `spec`",
                         ));
                     }
-                    source = Some((value, key == "wasm"));
+                    source = Some((content.parse()?, key == "wasm"));
                 }
                 "contract_id" => {
-                    if contract_id.replace(value).is_some() {
+                    if contract_id.replace(content.parse()?).is_some() {
                         return Err(syn::Error::new(key.span(), "duplicate contract_id"));
                     }
+                }
+                "empty_tuple_structs" => {
+                    if empty_tuple_structs.is_some() {
+                        return Err(syn::Error::new(key.span(), "duplicate empty_tuple_structs"));
+                    }
+                    let list;
+                    syn::bracketed!(list in content);
+                    let names = list.parse_terminated(|name| name.parse::<LitStr>(), Token![,])?;
+                    let mut types = BTreeSet::new();
+                    for name in names {
+                        if !types.insert(name.value()) {
+                            return Err(syn::Error::new(
+                                name.span(),
+                                "duplicate type name in empty_tuple_structs",
+                            ));
+                        }
+                    }
+                    empty_tuple_structs = Some(types);
                 }
                 _ => {
                     return Err(syn::Error::new(
                         key.span(),
-                        "expected wasm, spec, or contract_id",
+                        "expected wasm, spec, contract_id, or empty_tuple_structs",
                     ))
                 }
             }
@@ -70,6 +89,7 @@ impl Parse for Input {
             source,
             wasm,
             contract_id,
+            empty_tuple_structs: empty_tuple_structs.unwrap_or_default(),
         })
     }
 }
@@ -132,7 +152,7 @@ fn expand(input: Input) -> syn::Result<proc_macro2::TokenStream> {
             quote!(::#name)
         }
     };
-    let code = generate::module(&entries, &sdk).map_err(&error)?;
+    let code = generate::module(&entries, &sdk, &input.empty_tuple_structs).map_err(&error)?;
     let mut raw = Vec::new();
     for entry in &entries {
         raw.extend(
@@ -211,6 +231,8 @@ mod tests {
             quote!(mod x {spec="a",spec="b"}),
             quote!(mod x {source="a"}),
             quote!(mod x {wasm="a",contract_id="x",contract_id="y"}),
+            quote!(mod x {wasm="a",empty_tuple_structs=[],empty_tuple_structs=[]}),
+            quote!(mod x {wasm="a",empty_tuple_structs=["Empty","Empty"]}),
         ] {
             assert!(syn::parse2::<Input>(tokens).is_err());
         }
