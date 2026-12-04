@@ -122,6 +122,7 @@ pub struct ContractSpec {
     entries: Vec<ScSpecEntry>,
     tools: soroban_spec_tools::Spec,
     udts: bridge::UdtIndex,
+    events: events::EventIndex,
 }
 
 impl ContractSpec {
@@ -207,6 +208,7 @@ impl ContractSpec {
         }
         Ok(Self {
             udts: bridge::UdtIndex::new(&entries),
+            events: events::EventIndex::new(&entries),
             entries,
             // The wire entries are already owned; Spec::new would clone them.
             tools: soroban_spec_tools::Spec(Some(wire_entries)),
@@ -305,6 +307,14 @@ impl ContractSpec {
         ty: &ScSpecTypeDef,
     ) -> Result<native::Value, SpecError> {
         self.check_wire_type(value, ty, 0)?;
+        self.decode_validated_native(value, ty)
+    }
+
+    fn decode_validated_native(
+        &self,
+        value: &ScVal,
+        ty: &ScSpecTypeDef,
+    ) -> Result<native::Value, SpecError> {
         let native = self.decode_native(value, ty, 0)?;
         if self.encode_native(native::simplify(native.clone(), 0)?, ty, 0)? != *value {
             return Err(conversion("result does not match the declared wire type"));

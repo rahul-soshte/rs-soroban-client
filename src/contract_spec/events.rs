@@ -1,13 +1,18 @@
 //! SEP-48 event layout validation and native parameter decoding.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+};
 
 use serde::de::DeserializeOwned;
 use stellar_baselib::{
     address::{Address, AddressTrait},
     xdr::{
-        ContractEvent, ContractEventBody, ContractEventType, DiagnosticEvent, ScAddress,
+        ContractEvent, ContractEventBody, ContractEventType, DiagnosticEvent, ScAddress, ScMap,
         ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecEventV0, ScVal, Validate,
+        SCSYMBOL_LIMIT,
     },
 };
 
@@ -179,17 +184,157 @@ impl<'a> EventRef<'a> {
     }
 }
 
+fn topic_bytes(topic: &ScVal) -> Option<&[u8]> {
+    match topic {
+        ScVal::Symbol(symbol) => Some(symbol.as_slice()),
+        ScVal::String(string) if string.as_slice().len() <= SCSYMBOL_LIMIT as usize => {
+            Some(string.as_slice())
+        }
+        _ => None,
+    }
+}
+
 fn prefix_matches(spec: &ScSpecEventV0, topics: &[ScVal]) -> bool {
     topics.len() >= spec.prefix_topics.len()
         && spec
             .prefix_topics
             .iter()
             .zip(topics)
-            .all(|(prefix, topic)| match topic {
-                ScVal::Symbol(s) => prefix.as_slice() == s.as_slice(),
-                ScVal::String(s) => prefix.as_slice() == s.as_slice(),
-                _ => false,
-            })
+            .all(|(prefix, topic)| Some(prefix.as_slice()) == topic_bytes(topic))
+}
+
+#[derive(Clone, Default)]
+struct EventPrefixes {
+    entries: Vec<usize>,
+    children: HashMap<Box<[u8]>, Self>,
+}
+
+impl EventPrefixes {
+    fn candidates(&self, topics: &[ScVal]) -> [&[usize]; 3] {
+        // SEP-48 prefixes contain at most two topics. A payload can match
+        // definitions at any earlier node as well as at the deepest one.
+        let mut candidates: [&[usize]; 3] = [&self.entries, &[], &[]];
+        let mut node = self;
+        for (topic, entries) in topics.iter().zip(&mut candidates[1..]) {
+            let Some(child) = topic_bytes(topic).and_then(|bytes| node.children.get(bytes)) else {
+                break;
+            };
+            *entries = &child.entries;
+            node = child;
+        }
+        candidates
+    }
+}
+
+#[derive(Clone)]
+struct EventLayout {
+    data_params: Vec<usize>,
+}
+
+impl EventLayout {
+    fn new(spec: &ScSpecEventV0) -> Result<Self, &'static str> {
+        let mut names = HashSet::new();
+        let mut data_params = Vec::new();
+        for (index, param) in spec.params.iter().enumerate() {
+            std::str::from_utf8(param.name.as_slice())
+                .map_err(|_| "parameter names must be UTF-8")?;
+            if !names.insert(param.name.as_slice()) {
+                return Err("duplicate parameter name");
+            }
+            if param.location == ScSpecEventParamLocationV0::Data {
+                data_params.push(index);
+            }
+        }
+        match spec.data_format {
+            ScSpecEventDataFormat::SingleValue if data_params.len() > 1 => {
+                return Err("SINGLE_VALUE allows at most one data parameter");
+            }
+            ScSpecEventDataFormat::Map => {
+                // Canonical maps sort their symbol keys, while parameters
+                // may be declared in any order.
+                data_params.sort_unstable_by_key(|&index| spec.params[index].name.as_slice());
+            }
+            _ => {}
+        }
+        Ok(Self { data_params })
+    }
+}
+
+#[derive(Clone)]
+struct IndexedEvent {
+    entry: usize,
+    layout: Result<EventLayout, &'static str>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct EventIndex {
+    definitions: Vec<IndexedEvent>,
+    by_name: HashMap<Box<[u8]>, usize>,
+    prefixes: EventPrefixes,
+}
+
+impl EventIndex {
+    pub(super) fn new(entries: &[ScSpecEntry]) -> Self {
+        let mut index = Self::default();
+        for (entry, definition) in entries.iter().enumerate() {
+            let ScSpecEntry::EventV0(spec) = definition else {
+                continue;
+            };
+            let id = index.definitions.len();
+            index.definitions.push(IndexedEvent {
+                entry,
+                layout: EventLayout::new(spec),
+            });
+            index.by_name.insert(spec.name.as_slice().into(), id);
+            let mut prefix = &mut index.prefixes;
+            for topic in spec.prefix_topics.iter() {
+                prefix = prefix.children.entry(topic.as_slice().into()).or_default();
+            }
+            prefix.entries.push(id);
+        }
+        index
+    }
+}
+
+struct EventPayload<'a> {
+    topics: &'a [ScVal],
+    data: &'a ScVal,
+    valid_map: OnceCell<bool>,
+}
+
+enum EventData<'a> {
+    Single,
+    Vector(&'a [ScVal]),
+    Map(&'a ScMap),
+}
+
+// Keep errors cheap while searching for matches. Only render detailed
+// diagnostics when decoding a single or explicitly named definition.
+enum MatchError {
+    Spec(&'static str),
+    Layout(&'static str),
+    Value(usize, SpecError),
+}
+
+impl MatchError {
+    fn for_event(self, spec: &ScSpecEventV0) -> EventDecodeError {
+        let event = spec.name.to_utf8_string_lossy();
+        match self {
+            Self::Spec(reason) => EventDecodeError::InvalidSpec {
+                event,
+                reason: reason.into(),
+            },
+            Self::Layout(reason) => EventDecodeError::InvalidLayout {
+                event,
+                reason: reason.into(),
+            },
+            Self::Value(index, source) => EventDecodeError::InvalidValue {
+                event,
+                parameter: spec.params[index].name.to_utf8_string_lossy(),
+                source: Box::new(source),
+            },
+        }
+    }
 }
 
 fn deserialize<T: DeserializeOwned>(value: native::Value) -> Result<T, EventDecodeError> {
@@ -203,15 +348,30 @@ fn deserialize<T: DeserializeOwned>(value: native::Value) -> Result<T, EventDeco
 impl ContractSpec {
     /// Find an event definition by its SEP-48 name.
     pub fn event(&self, name: &str) -> Result<&ScSpecEventV0, EventDecodeError> {
-        self.entries()
-            .iter()
-            .find_map(|entry| match entry {
-                ScSpecEntry::EventV0(event) if event.name.as_slice() == name.as_bytes() => {
-                    Some(event)
-                }
-                _ => None,
-            })
+        Ok(self.event_definition(self.event_id(name)?))
+    }
+
+    fn event_id(&self, name: &str) -> Result<usize, EventDecodeError> {
+        self.events
+            .by_name
+            .get(name.as_bytes())
+            .copied()
             .ok_or_else(|| EventDecodeError::UnknownEvent(name.into()))
+    }
+
+    fn event_definition(&self, id: usize) -> &ScSpecEventV0 {
+        let ScSpecEntry::EventV0(spec) = &self.entries()[self.events.definitions[id].entry] else {
+            unreachable!("event index points to event definitions");
+        };
+        spec
+    }
+
+    fn event_names(&self, mut ids: Vec<usize>) -> Vec<String> {
+        // Prefix buckets are queried by length, not by declaration order.
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| self.event_definition(id).name.to_utf8_string_lossy())
+            .collect()
     }
 
     /// Decode topic and data parameters into a native Rust struct. Selects a
@@ -225,39 +385,43 @@ impl ContractSpec {
         let event = event.into();
         event.contract_id()?;
         let (topics, data) = event.parts()?;
-        let candidates: Vec<_> = self
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                ScSpecEntry::EventV0(spec) if prefix_matches(spec, &topics) => Some(spec),
-                _ => None,
-            })
-            .collect();
-        if candidates.is_empty() {
+        let payload = EventPayload {
+            topics: &topics,
+            data: &data,
+            valid_map: OnceCell::new(),
+        };
+        let candidates = self.events.prefixes.candidates(payload.topics);
+        let mut ids = candidates.into_iter().flatten().copied().peekable();
+        let Some(first) = ids.next() else {
             return Err(EventDecodeError::NoMatchingEvent);
+        };
+        if ids.peek().is_none() {
+            return self.decode_selected_event(first, &payload);
         }
-        if candidates.len() == 1 {
-            return deserialize(self.event_parameters(candidates[0], &topics, &data)?);
-        }
-        let names = candidates
-            .iter()
-            .map(|s| s.name.to_utf8_string_lossy())
-            .collect();
-        let mut matches = Vec::new();
-        for spec in candidates {
-            if self.event_values(spec, &topics, &data).is_ok() {
-                matches.push(spec);
+
+        let mut first_match = None;
+        let mut other_matches = Vec::new();
+        for id in std::iter::once(first).chain(ids) {
+            if let Ok(values) = self.event_values(id, &payload) {
+                if first_match.is_none() {
+                    first_match = Some((id, values));
+                } else {
+                    other_matches.push(id);
+                }
             }
         }
-        match matches.len() {
-            0 => Err(EventDecodeError::NoMatchingShape { events: names }),
-            1 => deserialize(self.event_parameters(matches[0], &topics, &data)?),
-            _ => Err(EventDecodeError::Ambiguous {
-                events: matches
-                    .into_iter()
-                    .map(|spec| spec.name.to_utf8_string_lossy())
-                    .collect(),
-            }),
+        let Some((id, values)) = first_match else {
+            return Err(EventDecodeError::NoMatchingShape {
+                events: self.event_names(candidates.into_iter().flatten().copied().collect()),
+            });
+        };
+        if other_matches.is_empty() {
+            deserialize(self.event_parameters(self.event_definition(id), values)?)
+        } else {
+            other_matches.push(id);
+            Err(EventDecodeError::Ambiguous {
+                events: self.event_names(other_matches),
+            })
         }
     }
 
@@ -271,29 +435,41 @@ impl ContractSpec {
         let event = event.into();
         event.contract_id()?;
         let (topics, data) = event.parts()?;
-        deserialize(self.event_parameters(self.event(name)?, &topics, &data)?)
+        let payload = EventPayload {
+            topics: &topics,
+            data: &data,
+            valid_map: OnceCell::new(),
+        };
+        self.decode_selected_event(self.event_id(name)?, &payload)
+    }
+
+    fn decode_selected_event<T: DeserializeOwned>(
+        &self,
+        id: usize,
+        payload: &EventPayload<'_>,
+    ) -> Result<T, EventDecodeError> {
+        let spec = self.event_definition(id);
+        let values = self
+            .event_values(id, payload)
+            .map_err(|error| error.for_event(spec))?;
+        deserialize(self.event_parameters(spec, values)?)
     }
 
     fn event_parameters(
         &self,
         spec: &ScSpecEventV0,
-        topics: &[ScVal],
-        data: &ScVal,
+        values: Vec<&ScVal>,
     ) -> Result<native::Value, EventDecodeError> {
-        let values = self.event_values(spec, topics, data)?;
         let fields = spec
             .params
             .iter()
             .zip(values)
-            .map(|(param, value)| {
+            .enumerate()
+            .map(|(index, (param, value))| {
+                let value = self
+                    .decode_validated_native(value, &param.type_)
+                    .map_err(|source| MatchError::Value(index, source).for_event(spec))?;
                 let parameter = param.name.to_utf8_string_lossy();
-                let value = self.checked_native(value, &param.type_).map_err(|source| {
-                    EventDecodeError::InvalidValue {
-                        event: spec.name.to_utf8_string_lossy(),
-                        parameter: parameter.clone(),
-                        source: Box::new(source),
-                    }
-                })?;
                 Ok((native::Value::String(parameter.into()), value))
             })
             .collect::<Result<_, EventDecodeError>>()?;
@@ -304,100 +480,84 @@ impl ContractSpec {
     // support and the caller's Rust type must not resolve schema ambiguity.
     fn event_values<'a>(
         &self,
-        spec: &ScSpecEventV0,
-        topics: &'a [ScVal],
-        data: &'a ScVal,
-    ) -> Result<Vec<&'a ScVal>, EventDecodeError> {
+        id: usize,
+        payload: &EventPayload<'a>,
+    ) -> Result<Vec<&'a ScVal>, MatchError> {
+        use MatchError::Layout as layout;
         use ScSpecEventParamLocationV0 as Location;
-        let name = spec.name.to_utf8_string_lossy();
-        let layout = |reason: &str| EventDecodeError::InvalidLayout {
-            event: name.clone(),
-            reason: reason.into(),
-        };
-        let invalid_spec = |reason: &str| EventDecodeError::InvalidSpec {
-            event: name.clone(),
-            reason: reason.into(),
-        };
-        let mut parameter_names = HashSet::new();
-        for param in spec.params.iter() {
-            std::str::from_utf8(param.name.as_slice())
-                .map_err(|_| invalid_spec("parameter names must be UTF-8"))?;
-            if !parameter_names.insert(param.name.as_slice()) {
-                return Err(invalid_spec("duplicate parameter name"));
-            }
-        }
-        let topic_count = spec
-            .params
-            .iter()
-            .filter(|p| p.location == Location::TopicList)
-            .count();
-        let data_count = spec.params.len() - topic_count;
-        if spec.data_format == ScSpecEventDataFormat::SingleValue && data_count > 1 {
-            return Err(invalid_spec(
-                "SINGLE_VALUE allows at most one data parameter",
-            ));
-        }
-        if !prefix_matches(spec, topics) {
+        let spec = self.event_definition(id);
+        let event_layout = self.events.definitions[id]
+            .layout
+            .as_ref()
+            .map_err(|&reason| MatchError::Spec(reason))?;
+        let data_count = event_layout.data_params.len();
+        let topic_count = spec.params.len() - data_count;
+        let prefix_count = spec.prefix_topics.len();
+        if !prefix_matches(spec, payload.topics) {
             return Err(layout("static topic prefix mismatch"));
         }
-        if topics.len() != spec.prefix_topics.len() + topic_count {
+        if payload.topics.len() != prefix_count + topic_count {
             return Err(layout("topic count mismatch"));
         }
-        let data_values: Vec<&ScVal> = match spec.data_format {
-            ScSpecEventDataFormat::SingleValue if data_count == 0 => {
-                if *data != ScVal::Void {
+        let data = match spec.data_format {
+            ScSpecEventDataFormat::SingleValue => {
+                if data_count == 0 && *payload.data != ScVal::Void {
                     return Err(layout("expected void data for zero parameters"));
                 }
-                Vec::new()
+                EventData::Single
             }
-            ScSpecEventDataFormat::SingleValue => vec![data],
             ScSpecEventDataFormat::Vec => {
-                let ScVal::Vec(Some(values)) = data else {
+                let ScVal::Vec(Some(values)) = payload.data else {
                     return Err(layout("expected vector data"));
                 };
                 if values.len() != data_count {
                     return Err(layout("data parameter count mismatch"));
                 }
-                values.iter().collect()
+                EventData::Vector(values.as_slice())
             }
             ScSpecEventDataFormat::Map => {
-                let ScVal::Map(Some(values)) = data else {
+                let ScVal::Map(Some(values)) = payload.data else {
                     return Err(layout("expected map data"));
                 };
-                values
-                    .validate()
-                    .map_err(|_| layout("invalid, duplicate or unsorted map entries"))?;
                 if values.len() != data_count {
                     return Err(layout("data parameter count mismatch"));
                 }
-                let parameters = spec.params.iter().filter(|p| p.location == Location::Data);
-                parameters
-                    .map(|p| {
-                        let entry = values.iter().find(|entry| {
-                        matches!(&entry.key, ScVal::Symbol(s) if s.as_slice() == p.name.as_slice())
-                    }).ok_or_else(|| layout("missing named data parameter"))?;
-                        Ok(&entry.val)
-                    })
-                    .collect::<Result<_, EventDecodeError>>()?
+                EventData::Map(values)
             }
         };
-        let mut topics = topics[spec.prefix_topics.len()..].iter();
-        let mut data = data_values.into_iter();
-        let mut values = Vec::with_capacity(spec.params.len());
-        for param in spec.params.iter() {
-            let value = match param.location {
-                Location::TopicList => topics.next(),
-                Location::Data => data.next(),
+        // A single data value is already in its slot. Fill the topic and
+        // container slots in declaration order before checking their types.
+        let mut values = vec![payload.data; spec.params.len()];
+        let topic_slots = values
+            .iter_mut()
+            .zip(spec.params.iter())
+            .filter(|(_, param)| param.location == Location::TopicList);
+        for ((slot, _), topic) in topic_slots.zip(&payload.topics[prefix_count..]) {
+            *slot = topic;
+        }
+        match data {
+            EventData::Single => {}
+            EventData::Vector(data) => {
+                for (&slot, value) in event_layout.data_params.iter().zip(data) {
+                    values[slot] = value;
+                }
             }
-            .ok_or_else(|| layout("missing parameter"))?;
-            let parameter = param.name.to_utf8_string_lossy();
+            EventData::Map(map) => {
+                for (&slot, entry) in event_layout.data_params.iter().zip(map.iter()) {
+                    let name = spec.params[slot].name.as_slice();
+                    if !matches!(&entry.key, ScVal::Symbol(symbol) if symbol.as_slice() == name) {
+                        return Err(layout("missing or noncanonical named data parameter"));
+                    }
+                    values[slot] = &entry.val;
+                }
+                if !payload.valid_map.get_or_init(|| map.validate().is_ok()) {
+                    return Err(layout("invalid, duplicate or unsorted map entries"));
+                }
+            }
+        }
+        for (index, (param, value)) in spec.params.iter().zip(&values).enumerate() {
             self.check_wire_type(value, &param.type_, 0)
-                .map_err(|source| EventDecodeError::InvalidValue {
-                    event: name.clone(),
-                    parameter: parameter.clone(),
-                    source: Box::new(source),
-                })?;
-            values.push(value);
+                .map_err(|source| MatchError::Value(index, source))?;
         }
         Ok(values)
     }

@@ -353,6 +353,109 @@ fn matches_shared_prefix_using_the_complete_wire_shape() {
 }
 
 #[test]
+fn overlapping_prefix_lengths_report_matches_in_declaration_order() {
+    use ScSpecEventDataFormat::SingleValue;
+    use ScSpecEventParamLocationV0 as L;
+    use ScSpecTypeDef as T;
+    let spec = spec(vec![
+        definition(
+            "Two",
+            &["changed", "v1"],
+            &[("value", T::U32, L::Data)],
+            SingleValue,
+        ),
+        definition(
+            "Zero",
+            &[],
+            &[
+                ("first", T::Val, L::TopicList),
+                ("second", T::Val, L::TopicList),
+                ("value", T::U32, L::Data),
+            ],
+            SingleValue,
+        ),
+        definition(
+            "One",
+            &["changed"],
+            &[("second", T::Val, L::TopicList), ("value", T::U32, L::Data)],
+            SingleValue,
+        ),
+        definition(
+            "Unrelated",
+            &["changed", "v2"],
+            &[("value", T::U32, L::Data)],
+            SingleValue,
+        ),
+    ]);
+    let topics = || vec![string("changed"), symbol("v1")];
+    let expected = ["Two", "Zero", "One"];
+    assert!(matches!(
+        spec.decode_event::<Changed>(&event(topics(), ScVal::U32(7))),
+        Err(EventDecodeError::Ambiguous { events }) if events == expected
+    ));
+    assert!(matches!(
+        spec.decode_event::<Changed>(&event(topics(), ScVal::Bool(false))),
+        Err(EventDecodeError::NoMatchingShape { events }) if events == expected
+    ));
+    for first in [ScVal::U32(1), string(&"changed".repeat(10))] {
+        let raw = event(vec![first, symbol("v1")], ScVal::U32(7));
+        assert_eq!(
+            spec.decode_event::<Changed>(&raw).unwrap(),
+            Changed { value: 7 }
+        );
+    }
+}
+
+#[test]
+fn same_prefix_candidates_can_be_rejected_by_topic_count_or_data_layout() {
+    use ScSpecEventDataFormat as Format;
+    use ScSpecEventParamLocationV0 as L;
+    use ScSpecTypeDef as T;
+    let mut definitions: Vec<_> = (0..32)
+        .map(|index| {
+            definition(
+                &format!("ExtraTopic{index}"),
+                &["changed"],
+                &[("extra", T::U32, L::TopicList), ("value", T::Val, L::Data)],
+                Format::Map,
+            )
+        })
+        .collect();
+    definitions.extend([
+        definition(
+            "Vector",
+            &["changed"],
+            &[("value", T::Val, L::Data)],
+            Format::Vec,
+        ),
+        definition(
+            "WrongKey",
+            &["changed"],
+            &[("other", T::Val, L::Data)],
+            Format::Map,
+        ),
+        definition(
+            "WrongType",
+            &["changed"],
+            &[("value", T::String, L::Data)],
+            Format::Map,
+        ),
+        definition(
+            "Expected",
+            &["changed"],
+            &[("value", T::U32, L::Data)],
+            Format::Map,
+        ),
+    ]);
+    let spec = spec(definitions);
+    let raw = event(vec![symbol("changed")], map(vec![("value", ScVal::U32(7))]));
+    assert_eq!(
+        spec.decode_event::<Changed>(&raw).unwrap(),
+        Changed { value: 7 }
+    );
+}
+
+#[test]
 fn shared_prefix_matching_checks_nested_udt_parameter_types() {
     let make_struct = |name: &str, ty: ScSpecTypeDef| {
         ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
