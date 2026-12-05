@@ -23,11 +23,13 @@ const COMPLETE: &str = include_str!("../../tests/fixtures/stellar_toml/complete.
 #[test]
 fn constructs_the_well_known_url_from_a_domain() {
     assert_eq!(
-        stellar_toml_url("EXAMPLE.org").unwrap().as_str(),
+        stellar_toml_url("EXAMPLE.org", "https").unwrap().as_str(),
         "https://example.org/.well-known/stellar.toml"
     );
     assert_eq!(
-        stellar_toml_url("bücher.example").unwrap().as_str(),
+        stellar_toml_url("bücher.example", "https")
+            .unwrap()
+            .as_str(),
         "https://xn--bcher-kva.example/.well-known/stellar.toml"
     );
 }
@@ -64,16 +66,78 @@ fn permits_only_public_addresses() {
 
 #[tokio::test]
 async fn reports_a_connection_error_when_dns_has_no_public_addresses() {
-    let Err(StellarTomlError::Transport(error)) = StellarToml::resolve("localhost").await else {
-        panic!("expected the resolver to reject localhost");
+    for (allow_http, expected_scheme) in [(false, "https"), (true, "http")] {
+        let options = StellarTomlResolveOptions {
+            allow_http,
+            ..Default::default()
+        };
+        let Err(StellarTomlError::Transport(error)) =
+            StellarToml::resolve_with_options("localhost", options).await
+        else {
+            panic!("expected the resolver to reject localhost");
+        };
+        assert_eq!(error.url().unwrap().scheme(), expected_scheme);
+        assert!(error.is_connect());
+        let mut causes =
+            std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
+        assert!(
+            causes.any(|cause| cause.to_string() == "host has no public IP addresses"),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn both_options_allow_a_local_http_fetch_and_same_scheme_redirect() {
+    let server = MockServer::start().await;
+    let redirect = format!("{}/stellar.toml", server.uri());
+    Mock::given(method("GET"))
+        .and(path(WELL_KNOWN_PATH))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", redirect.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/stellar.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SDF))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let options = StellarTomlResolveOptions {
+        allow_http: true,
+        allow_non_public_addresses: true,
     };
-    assert!(error.is_connect());
-    let mut causes =
-        std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
-    assert!(
-        causes.any(|cause| cause.to_string() == "host has no public IP addresses"),
-        "{error:?}"
-    );
+    let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
+    url.set_port(Some(server.address().port())).unwrap();
+    let info = resolve_url(client_builder(options).build().unwrap(), url)
+        .await
+        .unwrap();
+    assert_eq!(info, StellarToml::parse(SDF).unwrap());
+}
+
+#[tokio::test]
+async fn rejects_an_http_to_https_redirect_in_http_mode() {
+    let server = MockServer::start().await;
+    let mut target = Url::parse(&server.uri()).unwrap();
+    target.set_scheme("https").unwrap();
+    Mock::given(method("GET"))
+        .and(path(WELL_KNOWN_PATH))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", target.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let options = StellarTomlResolveOptions {
+        allow_http: true,
+        allow_non_public_addresses: true,
+    };
+    let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
+    url.set_port(Some(server.address().port())).unwrap();
+    assert!(matches!(
+        resolve_url(client_builder(options).build().unwrap(), url).await,
+        Err(StellarTomlError::Transport(error)) if error.is_redirect()
+    ));
 }
 
 // Use a real local TLS connection. Override DNS only for the test server;
@@ -93,12 +157,12 @@ async fn mock_https(response: Vec<u8>) -> Result<StellarToml, StellarTomlError> 
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let client = client_builder()
+    let client = client_builder(StellarTomlResolveOptions::default())
         .add_root_certificate(certificate)
         .resolve(DOMAIN, address)
         .build()
         .unwrap();
-    let mut url = stellar_toml_url(DOMAIN).unwrap();
+    let mut url = stellar_toml_url(DOMAIN, "https").unwrap();
     url.set_port(Some(address.port())).unwrap();
 
     let server = async move {
