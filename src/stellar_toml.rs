@@ -16,13 +16,12 @@
 
 use std::{io, net::IpAddr, str, sync::Arc, time::Duration};
 
-use hyper::client::connect::dns::{GaiResolver, Name};
-use hyper::service::Service;
-use reqwest::dns::{Addrs, Resolve, Resolving};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
+use tokio::net::lookup_host;
 
 /// Maximum size in bytes of a SEP-1 file (100 KiB).
 pub const STELLAR_TOML_MAX_SIZE: usize = 100 * 1024;
@@ -178,15 +177,14 @@ impl Resolve for PublicDnsResolver {
         Box::pin(async move {
             // Return filtered addresses to the connector itself so it never
             // has to resolve the hostname again after validation.
-            let mut addresses = GaiResolver::new()
-                .call(name)
+            let addresses: Vec<_> = lookup_host((name.as_str(), 0))
                 .await?
                 .filter(|address| is_public_address(address.ip()))
-                .peekable();
-            if addresses.peek().is_none() {
+                .collect();
+            if addresses.is_empty() {
                 return Err(io::Error::other("host has no public IP addresses").into());
             }
-            let addresses: Addrs = Box::new(addresses);
+            let addresses: Addrs = Box::new(addresses.into_iter());
             Ok(addresses)
         })
     }
