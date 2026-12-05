@@ -88,7 +88,7 @@ async fn reports_a_connection_error_when_dns_has_no_public_addresses() {
 }
 
 #[tokio::test]
-async fn both_options_allow_a_local_http_fetch_and_same_scheme_redirect() {
+async fn follows_an_allowed_same_scheme_redirect() {
     let server = MockServer::start().await;
     let redirect = format!("{}/stellar.toml", server.uri());
     Mock::given(method("GET"))
@@ -107,6 +107,7 @@ async fn both_options_allow_a_local_http_fetch_and_same_scheme_redirect() {
     let options = StellarTomlResolveOptions {
         allow_http: true,
         allow_non_public_addresses: true,
+        allowed_redirects: 1,
     };
     let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
     url.set_port(Some(server.address().port())).unwrap();
@@ -114,6 +115,39 @@ async fn both_options_allow_a_local_http_fetch_and_same_scheme_redirect() {
         .await
         .unwrap();
     assert_eq!(info, StellarToml::parse(SDF).unwrap());
+}
+
+#[tokio::test]
+async fn rejects_redirects_beyond_the_configured_limit() {
+    let server = MockServer::start().await;
+    for (from, to, hits) in [
+        (WELL_KNOWN_PATH, "/first", 2),
+        ("/first", "/second", 1),
+        ("/second", "/unused", 0),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(from))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", to))
+            .expect(hits)
+            .mount(&server)
+            .await;
+    }
+
+    let mut options = StellarTomlResolveOptions {
+        allow_http: true,
+        allow_non_public_addresses: true,
+        ..Default::default()
+    };
+    let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
+    url.set_port(Some(server.address().port())).unwrap();
+
+    for allowed_redirects in [options.allowed_redirects, 1] {
+        options.allowed_redirects = allowed_redirects;
+        assert!(matches!(
+            resolve_url(client_builder(options).build().unwrap(), url.clone()).await,
+            Err(StellarTomlError::Transport(error)) if error.is_redirect()
+        ));
+    }
 }
 
 #[tokio::test]
@@ -131,6 +165,7 @@ async fn rejects_an_http_to_https_redirect_in_http_mode() {
     let options = StellarTomlResolveOptions {
         allow_http: true,
         allow_non_public_addresses: true,
+        allowed_redirects: 1,
     };
     let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
     url.set_port(Some(server.address().port())).unwrap();
@@ -140,9 +175,16 @@ async fn rejects_an_http_to_https_redirect_in_http_mode() {
     ));
 }
 
+async fn mock_https(response: Vec<u8>) -> Result<StellarToml, StellarTomlError> {
+    mock_https_with_redirects(response, 0).await
+}
+
 // Use a real local TLS connection. Override DNS only for the test server;
 // redirect policy and the HTTPS-only setting still run as in production.
-async fn mock_https(response: Vec<u8>) -> Result<StellarToml, StellarTomlError> {
+async fn mock_https_with_redirects(
+    response: Vec<u8>,
+    allowed_redirects: usize,
+) -> Result<StellarToml, StellarTomlError> {
     const DOMAIN: &str = "sep1.test";
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec![DOMAIN.to_owned()]).unwrap();
@@ -157,11 +199,14 @@ async fn mock_https(response: Vec<u8>) -> Result<StellarToml, StellarTomlError> 
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let client = client_builder(StellarTomlResolveOptions::default())
-        .add_root_certificate(certificate)
-        .resolve(DOMAIN, address)
-        .build()
-        .unwrap();
+    let client = client_builder(StellarTomlResolveOptions {
+        allowed_redirects,
+        ..Default::default()
+    })
+    .add_root_certificate(certificate)
+    .resolve(DOMAIN, address)
+    .build()
+    .unwrap();
     let mut url = stellar_toml_url(DOMAIN, "https").unwrap();
     url.set_port(Some(address.port())).unwrap();
 
@@ -277,7 +322,7 @@ async fn rejects_an_https_to_http_redirect() {
     target.set_path(WELL_KNOWN_PATH);
     let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n");
     assert!(matches!(
-        mock_https(redirect.into_bytes()).await,
+        mock_https_with_redirects(redirect.into_bytes(), 1).await,
         Err(StellarTomlError::Transport(error)) if error.is_redirect()
     ));
     insecure.verify().await;
@@ -287,7 +332,9 @@ async fn rejects_an_https_to_http_redirect() {
 async fn rejects_an_https_redirect_to_an_ip_literal() {
     let redirect = b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/\r\n\
                      Content-Length: 0\r\nConnection: close\r\n\r\n";
-    let Err(StellarTomlError::Transport(error)) = mock_https(redirect.to_vec()).await else {
+    let Err(StellarTomlError::Transport(error)) =
+        mock_https_with_redirects(redirect.to_vec(), 1).await
+    else {
         panic!("expected the redirect policy to reject an IP literal");
     };
     assert!(error.is_redirect(), "{error:?}");

@@ -40,6 +40,11 @@ pub struct StellarTomlResolveOptions {
     /// Defaults to `false`. Enable only for trusted domains that need to
     /// resolve to private, loopback, or other non-public addresses.
     pub allow_non_public_addresses: bool,
+    /// Maximum number of redirects to follow. Defaults to `0` (no redirects).
+    ///
+    /// Redirects may change hosts, but must keep the original scheme and
+    /// satisfy the address policy. Exceeding the limit returns an error.
+    pub allowed_redirects: usize,
 }
 
 impl StellarTomlResolveOptions {
@@ -140,14 +145,15 @@ impl StellarToml {
     /// Fetch and parse `https://<domain>/.well-known/stellar.toml`.
     ///
     /// Pass a domain name such as `example.org`, without a scheme, port or path.
-    /// Connections, including redirects, are made directly over HTTPS to DNS
-    /// names that resolve to public IP addresses. System proxies are not used.
-    /// Linked currency files are never fetched.
+    /// Connections are made directly over HTTPS to DNS names that resolve to
+    /// public IP addresses. System proxies are not used.
+    /// Redirects are rejected unless explicitly enabled via
+    /// [`Self::resolve_with_options`]. Linked currency files are never fetched.
     pub async fn resolve(domain: &str) -> Result<Self, StellarTomlError> {
         Self::resolve_with_options(domain, StellarTomlResolveOptions::default()).await
     }
 
-    /// Fetch and parse `stellar.toml` with explicit transport and address options.
+    /// Fetch and parse `stellar.toml` with explicit transport, address, and redirect options.
     ///
     /// The input must still be a bare DNS name, without a scheme, port or path.
     /// All requests bypass system proxies. Linked currency files are never fetched.
@@ -190,7 +196,7 @@ fn stellar_toml_url(domain: &str, scheme: &str) -> Result<Url, StellarTomlError>
 }
 
 fn client_builder(options: StellarTomlResolveOptions) -> ClientBuilder {
-    let redirect_limit = Policy::default();
+    let redirect_limit = Policy::limited(options.allowed_redirects);
     let builder = Client::builder()
         .https_only(!options.allow_http)
         // Proxies can resolve the hostname themselves, bypassing our DNS filter.
