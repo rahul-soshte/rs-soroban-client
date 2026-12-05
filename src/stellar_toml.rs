@@ -27,6 +27,31 @@ use tokio::net::lookup_host;
 pub const STELLAR_TOML_MAX_SIZE: usize = 100 * 1024;
 const WELL_KNOWN_PATH: &str = "/.well-known/stellar.toml";
 
+/// Options for [`StellarToml::resolve_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StellarTomlResolveOptions {
+    /// Fetch over plain HTTP instead of HTTPS. Defaults to `false`.
+    ///
+    /// Use only for development or when you explicitly intend to fetch
+    /// unauthenticated metadata. Redirects must stay on the selected scheme.
+    pub allow_http: bool,
+    /// Disable public IP address filtering, including for redirects.
+    ///
+    /// Defaults to `false`. Enable only for trusted domains that need to
+    /// resolve to private, loopback, or other non-public addresses.
+    pub allow_non_public_addresses: bool,
+}
+
+impl StellarTomlResolveOptions {
+    fn scheme(self) -> &'static str {
+        if self.allow_http {
+            "http"
+        } else {
+            "https"
+        }
+    }
+}
+
 /// Failure to resolve or parse a SEP-1 file.
 #[derive(Debug, Error)]
 pub enum StellarTomlError {
@@ -119,12 +144,23 @@ impl StellarToml {
     /// names that resolve to public IP addresses. System proxies are not used.
     /// Linked currency files are never fetched.
     pub async fn resolve(domain: &str) -> Result<Self, StellarTomlError> {
-        let url = stellar_toml_url(domain)?;
-        resolve_url(client_builder().build()?, url).await
+        Self::resolve_with_options(domain, StellarTomlResolveOptions::default()).await
+    }
+
+    /// Fetch and parse `stellar.toml` with explicit transport and address options.
+    ///
+    /// The input must still be a bare DNS name, without a scheme, port or path.
+    /// All requests bypass system proxies. Linked currency files are never fetched.
+    pub async fn resolve_with_options(
+        domain: &str,
+        options: StellarTomlResolveOptions,
+    ) -> Result<Self, StellarTomlError> {
+        let url = stellar_toml_url(domain, options.scheme())?;
+        resolve_url(client_builder(options).build()?, url).await
     }
 }
 
-fn stellar_toml_url(domain: &str) -> Result<Url, StellarTomlError> {
+fn stellar_toml_url(domain: &str, scheme: &str) -> Result<Url, StellarTomlError> {
     let invalid = || StellarTomlError::InvalidDomain(domain.to_owned());
     if domain.is_empty()
         || domain.contains([':', '/', '\\', '@', '?', '#', '%', '[', ']'])
@@ -133,7 +169,7 @@ fn stellar_toml_url(domain: &str) -> Result<Url, StellarTomlError> {
         return Err(invalid());
     }
 
-    let mut url = Url::parse(&format!("https://{domain}")).map_err(|_| invalid())?;
+    let mut url = Url::parse(&format!("{scheme}://{domain}")).map_err(|_| invalid())?;
     let host = url.domain().ok_or_else(invalid)?;
     let name = host.strip_suffix('.').unwrap_or(host);
     if name.len() > 253
@@ -153,21 +189,28 @@ fn stellar_toml_url(domain: &str) -> Result<Url, StellarTomlError> {
     Ok(url)
 }
 
-fn client_builder() -> ClientBuilder {
+fn client_builder(options: StellarTomlResolveOptions) -> ClientBuilder {
     let redirect_limit = Policy::default();
-    Client::builder()
-        .https_only(true)
+    let builder = Client::builder()
+        .https_only(!options.allow_http)
         // Proxies can resolve the hostname themselves, bypassing our DNS filter.
         .no_proxy()
-        .dns_resolver(Arc::new(PublicDnsResolver))
         .redirect(Policy::custom(move |attempt| {
+            if attempt.url().scheme() != options.scheme() {
+                return attempt.error("stellar.toml redirects must keep the original scheme");
+            }
             // The connector skips DNS resolution for IP literals.
-            if attempt.url().domain().is_none() {
+            if !options.allow_non_public_addresses && attempt.url().domain().is_none() {
                 return attempt.error("stellar.toml redirects must use a DNS name");
             }
             redirect_limit.redirect(attempt)
         }))
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    if options.allow_non_public_addresses {
+        builder
+    } else {
+        builder.dns_resolver(Arc::new(PublicDnsResolver))
+    }
 }
 
 struct PublicDnsResolver;
