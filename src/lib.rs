@@ -103,6 +103,7 @@ pub use crate::server::*;
 pub mod error;
 /// Soroban bindings
 pub mod soroban_rpc;
+pub mod stellar_toml;
 /// Transaction module
 pub mod transaction;
 pub use stellar_baselib::*;
