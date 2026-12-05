@@ -32,8 +32,52 @@ fn constructs_the_well_known_url_from_a_domain() {
     );
 }
 
-// Use a real local TLS connection so the same reqwest HTTPS-only setting used
-// in production is exercised. Only the test certificate and port are injected.
+#[test]
+fn permits_only_public_addresses() {
+    for address in ["8.8.8.8", "2606:4700::1111"] {
+        assert!(is_public_address(address.parse().unwrap()), "{address}");
+    }
+
+    for address in [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.0.1",
+        "172.16.0.1",
+        "192.168.0.1",
+        "198.18.0.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::1",
+        "2001:db8::1",
+        "2002::1",
+        "3fff::1",
+        "fc00::1",
+        "fe80::1",
+    ] {
+        assert!(!is_public_address(address.parse().unwrap()), "{address}");
+    }
+}
+
+#[tokio::test]
+async fn reports_a_connection_error_when_dns_has_no_public_addresses() {
+    let Err(StellarTomlError::Transport(error)) = StellarToml::resolve("localhost").await else {
+        panic!("expected the resolver to reject localhost");
+    };
+    assert!(error.is_connect());
+    let mut causes =
+        std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
+    assert!(
+        causes.any(|cause| cause.to_string() == "host has no public IP addresses"),
+        "{error:?}"
+    );
+}
+
+// Use a real local TLS connection. Override DNS only for the test server;
+// redirect policy and the HTTPS-only setting still run as in production.
 async fn mock_https(response: Vec<u8>) -> Result<StellarToml, StellarTomlError> {
     const DOMAIN: &str = "sep1.test";
     let CertifiedKey { cert, signing_key } =
@@ -50,7 +94,6 @@ async fn mock_https(response: Vec<u8>) -> Result<StellarToml, StellarTomlError> 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let client = client_builder()
-        .no_proxy()
         .add_root_certificate(certificate)
         .resolve(DOMAIN, address)
         .build()
@@ -165,13 +208,23 @@ async fn rejects_an_https_to_http_redirect() {
         .expect(0)
         .mount(&insecure)
         .await;
-    let redirect = format!(
-        "HTTP/1.1 302 Found\r\nLocation: {}{WELL_KNOWN_PATH}\r\nContent-Length: 0\r\n\r\n",
-        insecure.uri()
-    );
+    let mut target = Url::parse(&insecure.uri()).unwrap();
+    target.set_host(Some("localhost")).unwrap();
+    target.set_path(WELL_KNOWN_PATH);
+    let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n");
     assert!(matches!(
         mock_https(redirect.into_bytes()).await,
-        Err(StellarTomlError::Transport(_))
+        Err(StellarTomlError::Transport(error)) if error.is_redirect()
     ));
     insecure.verify().await;
+}
+
+#[tokio::test]
+async fn rejects_an_https_redirect_to_an_ip_literal() {
+    let redirect = b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n";
+    let Err(StellarTomlError::Transport(error)) = mock_https(redirect.to_vec()).await else {
+        panic!("expected the redirect policy to reject an IP literal");
+    };
+    assert!(error.is_redirect(), "{error:?}");
 }

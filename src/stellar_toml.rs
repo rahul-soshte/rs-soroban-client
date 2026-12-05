@@ -14,8 +14,12 @@
 //!
 //! [sep-1]: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md
 
-use std::{str, time::Duration};
+use std::{io, net::IpAddr, str, sync::Arc, time::Duration};
 
+use hyper::client::connect::dns::{GaiResolver, Name};
+use hyper::service::Service;
+use reqwest::dns::{Addrs, Resolve, Resolving};
+use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
@@ -112,7 +116,9 @@ impl StellarToml {
     /// Fetch and parse `https://<domain>/.well-known/stellar.toml`.
     ///
     /// Pass a domain name such as `example.org`, without a scheme, port or path.
-    /// Only HTTPS redirects are followed. Linked currency files are never fetched.
+    /// Connections, including redirects, are made directly over HTTPS to DNS
+    /// names that resolve to public IP addresses. System proxies are not used.
+    /// Linked currency files are never fetched.
     pub async fn resolve(domain: &str) -> Result<Self, StellarTomlError> {
         let url = stellar_toml_url(domain)?;
         resolve_url(client_builder().build()?, url).await
@@ -149,9 +155,72 @@ fn stellar_toml_url(domain: &str) -> Result<Url, StellarTomlError> {
 }
 
 fn client_builder() -> ClientBuilder {
+    let redirect_limit = Policy::default();
     Client::builder()
         .https_only(true)
+        // Proxies can resolve the hostname themselves, bypassing our DNS filter.
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicDnsResolver))
+        .redirect(Policy::custom(move |attempt| {
+            // The connector skips DNS resolution for IP literals.
+            if attempt.url().domain().is_none() {
+                return attempt.error("stellar.toml redirects must use a DNS name");
+            }
+            redirect_limit.redirect(attempt)
+        }))
         .timeout(Duration::from_secs(10))
+}
+
+struct PublicDnsResolver;
+
+impl Resolve for PublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            // Return filtered addresses to the connector itself so it never
+            // has to resolve the hostname again after validation.
+            let mut addresses = GaiResolver::new()
+                .call(name)
+                .await?
+                .filter(|address| is_public_address(address.ip()))
+                .peekable();
+            if addresses.peek().is_none() {
+                return Err(io::Error::other("host has no public IP addresses").into());
+            }
+            let addresses: Addrs = Box::new(addresses);
+            Ok(addresses)
+        })
+    }
+}
+
+fn is_public_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            // Exclude private and special-use ranges, including shared address
+            // space, benchmarking, documentation, and reserved addresses.
+            !matches!(
+                address.octets(),
+                [0 | 10 | 127 | 224..=255, ..]
+                    | [100, 64..=127, ..]
+                    | [169, 254, ..]
+                    | [172, 16..=31, ..]
+                    | [192, 0, 0 | 2, _]
+                    | [192, 88, 99, _]
+                    | [192, 168, ..]
+                    | [198, 18 | 19, ..]
+                    | [198, 51, 100, _]
+                    | [203, 0, 113, _]
+            )
+        }
+        IpAddr::V6(address) => {
+            // Only global unicast space, excluding protocol assignments, 6to4,
+            // and documentation. IPv4-mapped addresses are outside this space.
+            matches!(address.segments(), [0x2000..=0x3fff, ..])
+                && !matches!(
+                    address.segments(),
+                    [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
+                )
+        }
+    }
 }
 
 async fn resolve_url(client: Client, url: Url) -> Result<StellarToml, StellarTomlError> {
