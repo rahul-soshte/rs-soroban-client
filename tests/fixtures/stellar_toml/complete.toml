@@ -1,0 +1,95 @@
+VERSION = "2.7.0"
+NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
+FEDERATION_SERVER = "https://example.org/federation"
+AUTH_SERVER = "https://example.org/compliance"
+TRANSFER_SERVER = "https://example.org/sep6"
+TRANSFER_SERVER_SEP0024 = "https://example.org/sep24"
+KYC_SERVER = "https://example.org/kyc"
+WEB_AUTH_ENDPOINT = "https://example.org/sep10"
+WEB_AUTH_FOR_CONTRACTS_ENDPOINT = "https://example.org/sep45"
+WEB_AUTH_CONTRACT_ID = "CD3LA6RKF5D2FN2R2L57MWXLBRSEWWENE74YBEFZSSGNJRJGICFGQXMX"
+SIGNING_KEY = "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR"
+HORIZON_URL = "https://example.org/horizon"
+ACCOUNTS = ["GCSGSR6KQQ5BP2FXVPWRL6SWPUSFWLVONLIBJZUKTVQB5FYJFVL6XOXE"]
+URI_REQUEST_SIGNING_KEY = "GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B"
+DIRECT_PAYMENT_SERVER = "https://example.org/sep31"
+ANCHOR_QUOTE_SERVER = "https://example.org/sep38"
+
+[X_EXTENSION]
+nested = { enabled = true }
+
+[DOCUMENTATION]
+ORG_NAME = "Example Financial LLC"
+ORG_DBA = "Example"
+ORG_URL = "https://example.org"
+ORG_LOGO = "https://example.org/logo.png"
+ORG_DESCRIPTION = "An example anchor"
+ORG_PHYSICAL_ADDRESS = "1 Example Street"
+ORG_PHYSICAL_ADDRESS_ATTESTATION = "https://example.org/address.pdf"
+ORG_PHONE_NUMBER = "+14155552671"
+ORG_PHONE_NUMBER_ATTESTATION = "https://example.org/phone.pdf"
+ORG_KEYBASE = "example_keybase"
+ORG_TWITTER = "example_twitter"
+ORG_GITHUB = "example_github"
+ORG_OFFICIAL_EMAIL = "partners@example.org"
+ORG_SUPPORT_EMAIL = "support@example.org"
+ORG_LICENSING_AUTHORITY = "Example Authority"
+ORG_LICENSE_TYPE = "Example License"
+ORG_LICENSE_NUMBER = "1234"
+X_ORG_EXTENSION = ["extra"]
+
+[[PRINCIPALS]]
+name = "Jane Example"
+email = "jane@example.org"
+keybase = "jane_keybase"
+telegram = "jane_telegram"
+twitter = "jane_twitter"
+github = "jane_github"
+id_photo_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+verification_photo_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+x_contact_extension = { enabled = true }
+
+[[CURRENCIES]]
+code = "TBTC"
+issuer = "GCSGSR6KQQ5BP2FXVPWRL6SWPUSFWLVONLIBJZUKTVQB5FYJFVL6XOXE"
+code_template = "TBTC????????"
+status = "test"
+display_decimals = 7
+name = "Test Bitcoin"
+desc = "An example asset"
+conditions = "Available on testnet"
+image = "https://example.org/tbtc.png"
+fixed_number = 10000000000
+is_asset_anchored = true
+anchor_asset_type = "crypto"
+anchor_asset = "BTC"
+attestation_of_reserve = "https://example.org/reserves"
+redemption_instructions = "Contact the anchor to redeem"
+collateral_addresses = ["1BoatSLRHtKNngkdXEeobR76b53LETtpyT"]
+collateral_address_messages = ["Example collateral statement"]
+collateral_address_signatures = ["ZXhhbXBsZQ=="]
+regulated = true
+approval_server = "https://example.org/approve"
+approval_criteria = "SEP-12 verification is required"
+x_currency_extension = "extra"
+
+[[CURRENCIES]]
+code = "TOKEN"
+contract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+max_number = 100
+
+[[CURRENCIES]]
+code = "MORE"
+issuer = "GCSGSR6KQQ5BP2FXVPWRL6SWPUSFWLVONLIBJZUKTVQB5FYJFVL6XOXE"
+is_unlimited = true
+
+[[CURRENCIES]]
+toml = "https://example.org/.well-known/OTHER.toml"
+
+[[VALIDATORS]]
+ALIAS = "example-au"
+DISPLAY_NAME = "Example Australia"
+PUBLIC_KEY = "GCSGSR6KQQ5BP2FXVPWRL6SWPUSFWLVONLIBJZUKTVQB5FYJFVL6XOXE"
+HOST = "core-au.example.org:11625"
+HISTORY = "https://history.example.org/au"
+X_VALIDATOR_EXTENSION = true
