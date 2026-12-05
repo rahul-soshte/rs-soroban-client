@@ -1,0 +1,21 @@
+[package]
+name = "soroban-client-macros"
+version = "0.8.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Offline SEP-48 RPC binding macros for soroban-client"
+repository = "https://github.com/rahul-soshte/rs-soroban-client"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+proc-macro-crate = "3"
+heck = "0.5"
+soroban-spec = "=30.0.0-rc.1"
+stellar-xdr = { version = "=30.0.0", features = ["std"] }
+stellar-strkey = "1"
+wasmparser = "0.116.1"

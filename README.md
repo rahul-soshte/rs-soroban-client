@@ -99,6 +99,15 @@ let op = Operation::new().create_contract_from_external_ref(
 )?;
 ```
 
+## Calling Soroban contracts
+
+Use `contract-spec-macros` to generate a typed client from a local contract
+artifact, or `contract-spec` to read the deployed interface and call functions
+by name at runtime. Both accept native Rust values.
+
+The [contract client guide](docs/contract-client.md) walks through a Testnet
+example, signing and submission, typed errors and events, and interface discovery.
+
 ## Fee-bump submission
 
 `Server::send_transaction` accepts `Transaction`, `FeeBumpTransaction` and
