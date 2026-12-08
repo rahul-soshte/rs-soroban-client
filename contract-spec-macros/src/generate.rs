@@ -446,6 +446,8 @@ pub(super) fn module(
                 if [
                     "new",
                     "connect",
+                    "discover",
+                    "verify_spec",
                     "from_client",
                     "inner",
                     "into_inner",
@@ -560,11 +562,20 @@ pub(super) fn module(
             network: ::std::string::String,
         }
         impl<'s> Client<'s> {
+            /// Use the embedded spec without RPC. Call `verify_spec` to check the deployment.
+            pub fn new(server:&'s __sdk::Server,contract_id:&str,network:&str)->::core::result::Result<Self,__sdk::contract_spec::SpecError> {
+                let inner = __sdk::contract_client::Client::from_spec(server, contract_id, spec()?)?;
+                Ok(Self{inner,network:network.into()})
+            }
             /// Discover a deployment and reject a different interface snapshot.
-            pub async fn new(server:&'s __sdk::Server,contract_id:&str,network:&str)->::core::result::Result<Self,__sdk::contract_spec::SpecError> {
+            pub async fn discover(server:&'s __sdk::Server,contract_id:&str,network:&str)->::core::result::Result<Self,__sdk::contract_spec::SpecError> {
                 Self::from_client(__sdk::contract_client::Client::new(server,contract_id).await?, network)
             }
-            /// Bind an already discovered client after validating its interface.
+            /// Check the currently deployed interface against the embedded spec.
+            pub async fn verify_spec(&self)->::core::result::Result<(),__sdk::contract_spec::SpecError> {
+                self.inner.verify_spec().await
+            }
+            /// Bind an existing client if its interface matches the embedded spec.
             pub fn from_client(inner:__sdk::contract_client::Client<'s>,network:&str)->::core::result::Result<Self,__sdk::contract_spec::SpecError> {
                 if inner.spec().entries()!=spec()?.entries() {
                     return Err(__sdk::contract_spec::SpecError::InvalidSpec(
@@ -577,7 +588,7 @@ pub(super) fn module(
             pub fn network(&self)->&str {&self.network}
             /// Access metadata, discovery and low-level dynamic calls.
             pub fn inner(&self)->&__sdk::contract_client::Client<'s> {&self.inner}
-            /// Return the discovered dynamic client.
+            /// Return the underlying dynamic client.
             pub fn into_inner(self)->__sdk::contract_client::Client<'s> {self.inner}
             /// Decode the named generated event and validate its emitting contract.
             pub fn decode_event<'e,E:__sdk::contract_bindings::SpecEvent>(

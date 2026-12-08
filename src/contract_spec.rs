@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use stellar_baselib::xdr::{
     Limited, Limits, ReadXdr, ScMetaEntry, ScSpecEntry, ScSpecFunctionV0, ScSpecTypeDef,
-    ScSpecUdtUnionCaseV0, ScVal,
+    ScSpecUdtUnionCaseV0, ScVal, WriteXdr,
 };
 
 mod bridge;
@@ -146,6 +146,33 @@ impl ContractSpec {
         let entries = soroban_spec::read::from_wasm(wasm)
             .map_err(|e| SpecError::InvalidSpec(e.to_string()))?;
         Self::new(entries)
+    }
+
+    /// Parse ordered, concatenated SEP-48 XDR entries, as used in `contractspecv0`
+    /// and in `contract_bindings!` spec snapshots. There is no vector length prefix.
+    pub fn from_xdr_bytes(bytes: &[u8]) -> Result<Self, SpecError> {
+        let entries = soroban_spec::read::parse_raw(bytes)
+            .map_err(|e| SpecError::InvalidSpec(e.to_string()))?;
+        Self::new(entries)
+    }
+
+    /// Serialize the original entries in order as a binary SEP-48 spec snapshot.
+    /// This does not include contract metadata or a Wasm container.
+    pub fn to_xdr_bytes(&self) -> Result<Vec<u8>, SpecError> {
+        let mut writer = Limited::new(
+            Vec::new(),
+            // Match parse_raw's limits, allowing for the reader's stream frame.
+            Limits {
+                depth: 499,
+                len: 16 * 1024 * 1024,
+            },
+        );
+        for entry in &self.entries {
+            entry
+                .write_xdr(&mut writer)
+                .map_err(|e| SpecError::InvalidSpec(e.to_string()))?;
+        }
+        Ok(writer.inner)
     }
 
     /// Construct an interface from decoded entries (also useful offline).
