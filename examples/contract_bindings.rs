@@ -25,7 +25,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = Keypair::random()?;
     let source = server.request_airdrop(&key.public_key()).await?;
 
-    let client = native::Client::new(&server, &id, Networks::testnet()).await?;
+    let client = native::Client::new(&server, &id, Networks::testnet())?;
+    client.verify_spec().await?;
 
     // Simulated
     let value = client.add(2, 3)?.simulate(&source).await?;

@@ -166,7 +166,5 @@ impl<T: DeserializeOwned, E: DeserializeOwned> Call<'_, '_, T, E> {
 /// Parse the binary, concatenated XDR entries embedded by a binding macro.
 #[doc(hidden)]
 pub fn spec(bytes: &[u8]) -> Result<ContractSpec, SpecError> {
-    let entries =
-        soroban_spec::read::parse_raw(bytes).map_err(|e| SpecError::InvalidSpec(e.to_string()))?;
-    ContractSpec::new(entries)
+    ContractSpec::from_xdr_bytes(bytes)
 }

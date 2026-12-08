@@ -38,7 +38,7 @@ async fn generated_client_calls_and_decodes_confirmed_events(
     let server = Server::new("https://soroban-testnet.stellar.org", Options::default())?;
     let key = Keypair::random()?;
     let mut source = server.request_airdrop(&key.public_key()).await?;
-    let client = native::Client::new(&server, &id, Networks::testnet()).await?;
+    let client = native::Client::discover(&server, &id, Networks::testnet()).await?;
     let call = client.add(2, 3)?;
     let prepared = call.prepare(&source).await?;
     assert_eq!(prepared.simulated_value, 5);

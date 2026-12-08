@@ -34,6 +34,27 @@ fn roundtrip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::
 }
 
 #[test]
+fn xdr_snapshot_preserves_entries_and_rejects_invalid_streams() {
+    let entries = entries();
+    let spec = ContractSpec::new(entries.clone()).unwrap();
+    let bytes = spec.to_xdr_bytes().unwrap();
+    let restored = ContractSpec::from_xdr_bytes(&bytes).unwrap();
+    assert_eq!(restored.entries(), entries);
+    assert_eq!(restored.to_xdr_bytes().unwrap(), bytes);
+
+    assert!(matches!(
+        ContractSpec::from_xdr_bytes(&bytes[..bytes.len() - 1]),
+        Err(SpecError::InvalidSpec(_))
+    ));
+    let mut duplicates = bytes;
+    duplicates.extend(entries[0].to_xdr(Limits::none()).unwrap());
+    assert!(matches!(
+        ContractSpec::from_xdr_bytes(&duplicates),
+        Err(SpecError::InvalidSpec(_))
+    ));
+}
+
+#[test]
 fn native_udts_follow_sep48_wire_format() {
     let spec = ContractSpec::new(entries()).unwrap();
     let record = Record {

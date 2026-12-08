@@ -49,7 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::new("https://soroban-testnet.stellar.org", Options::default())?;
     let network_passphrase = Networks::testnet();
     let source = server.get_account(&source_address).await?;
-    let generated_client = native::Client::new(&server, &contract_id, network_passphrase).await?;
+    let generated_client = native::Client::new(&server, &contract_id, network_passphrase)?;
+    generated_client.verify_spec().await?; // Optional deployment check.
 
     let value = generated_client.add(2, 3)?.simulate(&source).await?;
     println!("{value}"); // 5
@@ -60,17 +61,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Run `cargo run -- CONTRACT_ID SOURCE_ADDRESS`. For your own contract, replace
 the Wasm file or use `spec = "contracts/my-contract.xdr"` with a binary SEP-48
 entry stream. Paths are relative to your app's `Cargo.toml`. The macro reads
-the artifact at build time; `Client::new` checks that the deployed interface
-exactly matches it at runtime. If the interface changes, update the artifact
-and rebuild.
+the artifact at build time. Generated `Client::new` uses that snapshot and
+makes no RPC requests. `verify_spec().await` checks the current deployment
+against the snapshot, including the current target of a CAP-85 tag.
+`Client::discover(...).await` fetches and verifies the interface and loads
+deployed metadata at construction. If the interface changes, update the
+artifact and rebuild.
 
 ### Set a default contract ID
 
 Add `contract_id = "…",` next to `wasm` in the macro, using your deployed
 contract address. Then `native::Client::connect(&server, network_passphrase)`
-uses that address. Await it just like `Client::new`, which is still available
-when you choose the ID at runtime. Both check the deployed interface against
-the local artifact.
+uses that address. Like `Client::discover`, `connect` is async and checks the
+deployed interface against the local artifact.
 
 ### Generate a fieldless tuple struct
 
@@ -114,6 +117,30 @@ You can also pass a struct whose fields match the argument names. Add
 `serde = { version = "1", features = ["derive"] }` to derive `Serialize` or
 `Deserialize` for your own types. The generated client supplies these types
 for you.
+
+### Save and reuse a spec
+
+Save a deployed interface as the binary SEP-48 entry stream used by the
+bindings macro:
+
+```rust,ignore
+let spec = server.get_contract_spec(&contract_id).await?;
+std::fs::write("contracts/my-contract.xdr", spec.to_xdr_bytes()?)?;
+```
+
+In another run, load the same file and construct a dynamic client locally:
+
+```rust,ignore
+use soroban_client::{contract_client::Client, contract_spec::ContractSpec};
+
+let spec = ContractSpec::from_xdr_bytes(&std::fs::read("contracts/my-contract.xdr")?)?;
+let client = Client::from_spec(&server, &contract_id, spec)?;
+client.verify_spec().await?; // Optional deployment check.
+```
+
+The file contains the interface, not deployed metadata. Local clients have
+empty metadata even after verification. Use discovery when you need the
+metadata from the deployed Wasm.
 
 ## Submit a call
 
