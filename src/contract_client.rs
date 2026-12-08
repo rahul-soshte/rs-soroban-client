@@ -6,13 +6,19 @@
 //! accept a caller-signed envelope, wait for confirmation and decode its result.
 
 use serde::{de::DeserializeOwned, Serialize};
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// Typed event decoding errors and supported event inputs.
 pub use crate::contract_spec::{EventDecodeError, EventRef};
 use stellar_baselib::{
     account::Account,
     address::{Address, AddressTrait},
+    hashing::{HashingBehavior, Sha256Hasher},
     keypair::{Keypair, KeypairBehavior},
     operation::Operation,
     transaction::Transaction,
@@ -197,20 +203,133 @@ pub struct ConfirmedInvocation<T> {
 /// Default time spent waiting for a submitted invocation to confirm.
 pub const DEFAULT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// A contract interface snapshot discovered over RPC.
-///
-/// Recreate the client after upgrading a contract. No global cache is used;
-/// metadata and interface are parsed from the same fetched Wasm.
-pub struct Client<'a> {
-    server: &'a Server,
-    contract_id: String,
-    address: ScAddress,
+struct DiscoveredInterface {
     spec: ContractSpec,
     metadata: ContractMetadata,
 }
 
+pub(crate) struct DiscoveryCache {
+    capacity: usize,
+    entries: Mutex<VecDeque<([u8; 32], Arc<DiscoveredInterface>)>>,
+}
+
+impl Default for DiscoveryCache {
+    fn default() -> Self {
+        Self {
+            capacity: 32,
+            entries: Mutex::default(),
+        }
+    }
+}
+
+impl fmt::Debug for DiscoveryCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryCache")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiscoveryCache {
+    pub(crate) fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        let entries = self
+            .entries
+            .get_mut()
+            .expect("discovery cache lock poisoned");
+        let evict = entries.len().saturating_sub(capacity);
+        entries.drain(..evict);
+        if entries.capacity() > capacity {
+            entries.shrink_to_fit();
+        }
+    }
+
+    async fn discover(
+        &self,
+        server: &Server,
+        contract_id: &str,
+    ) -> Result<Arc<DiscoveredInterface>, SpecError> {
+        let hash = server.resolve_contract_wasm_hash(contract_id).await?;
+        if let Some(interface) = self.get(&hash) {
+            return Ok(interface);
+        }
+
+        let wasm = server.get_contract_wasm_by_hash(hash).await?;
+        let interface = Arc::new(DiscoveredInterface {
+            spec: ContractSpec::from_wasm(&wasm)?,
+            metadata: ContractMetadata::from_wasm(&wasm)?,
+        });
+        // Only share the result across contracts if the bytes match the requested hash.
+        if self.capacity > 0 && Sha256Hasher::hash(&wasm) == hash {
+            self.insert(hash, Arc::clone(&interface));
+        }
+        Ok(interface)
+    }
+
+    fn insert(&self, hash: [u8; 32], interface: Arc<DiscoveredInterface>) {
+        let mut entries = self.entries.lock().expect("discovery cache lock poisoned");
+        // Another caller may have populated the cache while we fetched the Wasm.
+        if let Some(index) = entries.iter().position(|(key, _)| *key == hash) {
+            entries.remove(index);
+        } else if entries.len() == self.capacity {
+            entries.pop_front();
+        }
+        entries.push_back((hash, interface));
+    }
+
+    fn get(&self, hash: &[u8; 32]) -> Option<Arc<DiscoveredInterface>> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let mut entries = self.entries.lock().expect("discovery cache lock poisoned");
+        let index = entries.iter().position(|(key, _)| key == hash)?;
+        let entry = entries.remove(index)?;
+        let interface = Arc::clone(&entry.1);
+        entries.push_back(entry);
+        Some(interface)
+    }
+}
+
+#[cfg(test)]
+mod discovery_cache_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_evicts_least_recently_used_entries() {
+        let mut cache = DiscoveryCache::default();
+        cache.set_capacity(2);
+        let interface = Arc::new(DiscoveredInterface {
+            spec: ContractSpec::new(Vec::new()).unwrap(),
+            metadata: ContractMetadata::default(),
+        });
+        cache.insert([1; 32], Arc::clone(&interface));
+        cache.insert([2; 32], Arc::clone(&interface));
+        assert!(cache.get(&[1; 32]).is_some());
+
+        cache.insert([3; 32], interface);
+        assert!(cache.get(&[2; 32]).is_none());
+        assert!(cache.get(&[3; 32]).is_some());
+
+        cache.set_capacity(1);
+        assert!(cache.get(&[1; 32]).is_none());
+        assert!(cache.get(&[3; 32]).is_some());
+    }
+}
+
+/// A contract interface snapshot discovered over RPC.
+///
+/// Recreate the client after upgrading a contract. Each construction resolves
+/// the current executable; the server can reuse a parsed interface and
+/// metadata for a Wasm hash it has already fetched.
+pub struct Client<'a> {
+    server: &'a Server,
+    contract_id: String,
+    address: ScAddress,
+    interface: Arc<DiscoveredInterface>,
+}
+
 impl<'a> Client<'a> {
-    /// Fetch a contract's Wasm and discover its interface and metadata.
+    /// Discover a contract's interface and metadata, fetching its Wasm on a cache miss.
     pub async fn new(server: &'a Server, contract_id: &str) -> Result<Self, SpecError> {
         let address = Address::new(contract_id)
             .and_then(|a| a.to_sc_address())
@@ -218,13 +337,12 @@ impl<'a> Client<'a> {
         if !matches!(address, ScAddress::Contract(_)) {
             return Err(SpecError::InvalidSpec("expected a contract address".into()));
         }
-        let wasm = server.get_contract_wasm_by_contract_id(contract_id).await?;
+        let interface = server.discovery_cache.discover(server, contract_id).await?;
         Ok(Self {
             server,
             contract_id: contract_id.into(),
             address,
-            spec: ContractSpec::from_wasm(&wasm)?,
-            metadata: ContractMetadata::from_wasm(&wasm)?,
+            interface,
         })
     }
 
@@ -235,17 +353,17 @@ impl<'a> Client<'a> {
 
     /// The discovered interface, including event specifications.
     pub fn spec(&self) -> &ContractSpec {
-        &self.spec
+        &self.interface.spec
     }
 
     /// Ordered metadata from the same Wasm as the interface.
     pub fn metadata(&self) -> &ContractMetadata {
-        &self.metadata
+        &self.interface.metadata
     }
 
     /// Unverified SEP-47 claims.
     pub fn sep_claims(&self) -> Result<Vec<u32>, SpecError> {
-        self.metadata.sep_claims()
+        self.metadata().sep_claims()
     }
 
     /// Validate and convert arguments, producing a reusable invocation.
@@ -254,7 +372,7 @@ impl<'a> Client<'a> {
         function: &str,
         args: &A,
     ) -> Result<Invocation<'_, 'a>, SpecError> {
-        let args = self.spec.encode_args(function, args)?;
+        let args = self.spec().encode_args(function, args)?;
         let operation = Operation::new()
             .invoke_contract(&self.contract_id, function, args, None)
             .map_err(|e| SpecError::Conversion(format!("{e:?}")))?;
@@ -529,7 +647,7 @@ impl Invocation<'_, '_> {
         if let ScVal::Error(ScError::Contract(code)) = value {
             return Err(self.contract_error(*code));
         }
-        Ok(self.client.spec.decode_result(&self.function, value)?)
+        Ok(self.client.spec().decode_result(&self.function, value)?)
     }
 
     fn check_simulation<E: DeserializeOwned>(
@@ -550,7 +668,7 @@ impl Invocation<'_, '_> {
     }
 
     fn contract_error<E: DeserializeOwned>(&self, code: u32) -> CallError<E> {
-        let failure = self.client.spec.contract_error(&self.function, code);
+        let failure = self.client.spec().contract_error(&self.function, code);
         if failure.candidates.len() == 1 {
             if let Ok(variant) = serde_json::from_value(serde_json::Value::String(
                 failure.candidates[0].variant.clone(),

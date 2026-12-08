@@ -259,6 +259,13 @@ let metadata = dynamic_client.metadata();
 let claims = dynamic_client.sep_claims()?;
 ```
 
+Creating a dynamic or generated client still resolves the deployed executable
+over RPC. A `Server` caches parsed interfaces and metadata by Wasm hash, so
+contracts with the same executable can share the result. The default capacity
+is 32 entries. Use `Server::with_discovery_cache_capacity` to change it, or
+set it to `0` to disable caching. Recreate the client after an upgrade to
+discover the new executable.
+
 With a generated client, access the discovered client through `.inner()` or
 read the local snapshot with `native::spec()`. To inspect a contract without
 creating a client, use `server.get_contract_spec`, `server.get_contract_metadata`,

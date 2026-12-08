@@ -251,6 +251,8 @@ impl Default for Options {
 pub struct Server {
     client: JsonRpc,
     friendbot_url: Option<String>,
+    #[cfg(feature = "contract-spec")]
+    pub(crate) discovery_cache: crate::contract_client::DiscoveryCache,
 }
 
 impl Server {
@@ -282,7 +284,19 @@ impl Server {
         Ok(Server {
             client: JsonRpc::new(server_url, opts.timeout, opts.headers),
             friendbot_url: opts.friendbot_url,
+            #[cfg(feature = "contract-spec")]
+            discovery_cache: Default::default(),
         })
+    }
+
+    /// Set how many parsed contract interfaces and their metadata this server caches.
+    ///
+    /// The default is 32 Wasm hashes. Use `0` to disable discovery caching.
+    /// Reducing the capacity evicts the least recently used entries first.
+    #[cfg(feature = "contract-spec")]
+    pub fn with_discovery_cache_capacity(mut self, capacity: usize) -> Self {
+        self.discovery_cache.set_capacity(capacity);
+        self
     }
 
     // RPC method implementations -------------------------------
@@ -751,6 +765,14 @@ impl Server {
         &self,
         contract_id: &str,
     ) -> Result<Vec<u8>, Error> {
+        let hash = self.resolve_contract_wasm_hash(contract_id).await?;
+        self.get_contract_wasm_by_hash(hash).await
+    }
+
+    pub(crate) async fn resolve_contract_wasm_hash(
+        &self,
+        contract_id: &str,
+    ) -> Result<[u8; 32], Error> {
         let entry = self
             .get_contract_data(
                 contract_id,
@@ -762,12 +784,9 @@ impl Server {
         if let LedgerEntryData::ContractData(data) = entry.to_data() {
             if let ScVal::ContractInstance(instance) = data.val {
                 return match instance.executable {
-                    ContractExecutable::Wasm(hash) => {
-                        self.get_contract_wasm_by_hash(hash.into()).await
-                    }
+                    ContractExecutable::Wasm(hash) => Ok(hash.into()),
                     ContractExecutable::ExternalRef(ext_ref) => {
-                        let hash = self.get_external_ref_wasm_hash(ext_ref).await?;
-                        self.get_contract_wasm_by_hash(hash).await
+                        self.get_external_ref_wasm_hash(ext_ref).await
                     }
                     // The Stellar Asset Contract is built in the host, it has no wasm.
                     ContractExecutable::StellarAsset => Err(Error::ContractCodeNotFound),
