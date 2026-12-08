@@ -134,6 +134,32 @@ async fn discovery_native_simulation_and_single_simulation_preparation() {
     );
 }
 
+#[tokio::test]
+async fn client_from_saved_spec_is_offline_until_verification() {
+    let (server, mock) = rpc(success()).await;
+    let bytes = ContractSpec::new(entries())
+        .unwrap()
+        .to_xdr_bytes()
+        .unwrap();
+    let spec = ContractSpec::from_xdr_bytes(&bytes).unwrap();
+    assert!(Client::from_spec(&server, ACCOUNT, spec.clone()).is_err());
+    let client = Client::from_spec(&server, CONTRACT, spec).unwrap();
+    let invocation = client.call("add", &(2u32, 3u32)).unwrap();
+    assert!(mock.received_requests().await.unwrap().is_empty());
+
+    client.verify_spec().await.unwrap();
+    assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+    assert!(client.metadata().entries.is_empty());
+    assert!(client.sep_claims().unwrap().is_empty());
+    assert_eq!(client.spec().entries(), entries());
+
+    let source = Account::new(ACCOUNT, "0").unwrap();
+    assert_eq!(
+        invocation.simulate::<u32>(&source, "test").await.unwrap(),
+        5
+    );
+}
+
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum ArithmeticError {
     Overflow,
