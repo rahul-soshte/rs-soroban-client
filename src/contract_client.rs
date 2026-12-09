@@ -30,7 +30,7 @@ use crate::{
         GetTransactionResponse, SendTransactionResponse, SendTransactionStatus,
         SimulateTransactionResponse, TransactionDetails, TransactionStatus,
     },
-    transaction::{assemble_transaction, TransactionEnvelopeSource},
+    transaction::{assemble_transaction_with_data, TransactionEnvelopeSource},
     Server, SimulationOptions,
 };
 
@@ -333,7 +333,7 @@ impl Invocation<'_, '_> {
             .server
             .simulate_transaction(&tx, options.simulation)
             .await?;
-        self.simulated_value(&sim)
+        self.simulated_result(&sim).map(|(value, _)| value)
     }
 
     /// Prepare an unsigned transaction and return its predicted native value.
@@ -360,27 +360,20 @@ impl Invocation<'_, '_> {
             .server
             .simulate_transaction(&tx, options.simulation)
             .await?;
-        self.check_simulation::<E>(&sim)?;
-        // Restoration is a distinct actionable error, not a missing return value.
-        if let Some((fee, data)) = sim.try_restore_transaction_data()? {
-            return Err(crate::error::Error::RestorationRequired(fee, data).into());
-        }
-        let value = self.simulated_value(&sim)?;
-        // Guard the older assembly helper's required-field assumptions.
-        if sim
+        let (value, auth) = self.simulated_result(&sim)?;
+        let invalid_assembly_data =
+            || CallError::<E>::InvalidResponse("missing or invalid assembly data".into());
+        let fee = sim
             .min_resource_fee
             .as_ref()
             .and_then(|s| s.parse::<u32>().ok())
             .and_then(|fee| tx.fee.checked_add(fee))
-            .is_none()
-            || sim.try_transaction_data()?.is_none()
-        {
-            return Err(CallError::InvalidResponse(
-                "missing or invalid assembly data".into(),
-            ));
-        }
+            .ok_or_else(invalid_assembly_data)?;
+        let data = sim
+            .try_transaction_data()?
+            .ok_or_else(invalid_assembly_data)?;
         Ok(PreparedInvocation {
-            transaction: assemble_transaction(&tx, sim)?,
+            transaction: assemble_transaction_with_data(&tx, fee, data, Some(auth))?,
             simulated_value: value,
         })
     }
@@ -508,18 +501,18 @@ impl Invocation<'_, '_> {
         }
     }
 
-    fn simulated_value<T: DeserializeOwned, E: DeserializeOwned>(
+    fn simulated_result<T: DeserializeOwned, E: DeserializeOwned>(
         &self,
         sim: &SimulateTransactionResponse,
-    ) -> Result<T, CallError<E>> {
+    ) -> Result<(T, Vec<SorobanAuthorizationEntry>), CallError<E>> {
         self.check_simulation(sim)?;
         if let Some((fee, data)) = sim.try_restore_transaction_data()? {
             return Err(crate::error::Error::RestorationRequired(fee, data).into());
         }
-        let (value, _) = sim
+        let (value, auth) = sim
             .try_result()?
             .ok_or_else(|| CallError::InvalidResponse("missing simulation result".into()))?;
-        self.decode_value(&value)
+        Ok((self.decode_value(&value)?, auth))
     }
 
     fn decode_value<T: DeserializeOwned, E: DeserializeOwned>(
