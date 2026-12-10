@@ -1,5 +1,4 @@
 use crate::{error::Error, soroban_rpc::*};
-use stellar_baselib::operation::Operation;
 pub use stellar_baselib::{
     account::Account,
     account::AccountBehavior,
@@ -15,6 +14,7 @@ pub use stellar_baselib::{
         ScVal, SorobanAuthorizationEntry, VecM,
     },
 };
+use stellar_baselib::{operation::Operation, xdr::SorobanTransactionData};
 
 /// A transaction that can provide its complete envelope for RPC submission.
 ///
@@ -117,8 +117,18 @@ pub fn assemble_transaction(
         .to_transaction_data()
         .expect("No transaction data");
 
+    assemble_transaction_with_data(tx, tx.fee + min_resource_fee, soroban_tx_data, sim_auth)
+}
+
+/// Assemble a validated Soroban transaction from already-decoded simulation data.
+pub(crate) fn assemble_transaction_with_data(
+    tx: &Transaction,
+    fee: u32,
+    soroban_tx_data: SorobanTransactionData,
+    sim_auth: Option<Vec<SorobanAuthorizationEntry>>,
+) -> Result<Transaction, Error> {
     let mut ntx = tx.clone();
-    ntx.fee += min_resource_fee;
+    ntx.fee = fee;
     ntx.soroban_data = Some(soroban_tx_data);
 
     // Process the operation
