@@ -164,6 +164,39 @@ Submission does not wait for confirmation. Poll `get_transaction` using the
 response's **outer transaction hash**, not `bump.inner_hash()`. A `PENDING`
 response alone is not proof of successful confirmation.
 
+## Memo-required destinations (SEP-29)
+
+`Server::send_transaction` checks [SEP-29] by default. When a transaction has no
+memo, the client fetches the `config.memo_required` flags for distinct non-muxed
+destinations of payments, strict path payments, and account merges in one RPC
+call. A flag value of `"1"` returns `Error::AccountRequiresMemo` with the account
+ID and zero-based operation index before submission. Transactions with a memo
+or no eligible destinations need no lookup. For fee bumps, the check uses the
+inner transaction.
+
+Use `rpc.check_memo_required(&tx).await?` to run the check without submitting,
+or opt out for a specific submission:
+
+```rust,ignore
+use soroban_client::SendTransactionOptions;
+
+let response = rpc
+    .send_transaction_with_options(
+        &tx,
+        SendTransactionOptions {
+            skip_memo_required_check: true,
+        },
+    )
+    .await?;
+```
+
+[SEP-29]: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md
+
+To look up accounts before building a transaction, pass `G…` addresses parsed
+as `soroban_client::xdr::AccountId` to `rpc.get_memo_requirements(&account_ids)`.
+It returns one `{ account_id, required }` result per input. Only the flag value
+`"1"` means a memo is required. A missing flag or any other value yields `false`.
+
 
 ## Running Examples
 
