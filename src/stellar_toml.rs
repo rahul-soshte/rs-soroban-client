@@ -28,7 +28,7 @@ pub const STELLAR_TOML_MAX_SIZE: usize = 100 * 1024;
 const WELL_KNOWN_PATH: &str = "/.well-known/stellar.toml";
 
 /// Options for [`StellarToml::resolve_with_options`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct StellarTomlResolveOptions {
     /// Fetch over plain HTTP instead of HTTPS. Defaults to `false`.
     ///
@@ -45,6 +45,20 @@ pub struct StellarTomlResolveOptions {
     /// Redirects may change hosts, but must keep the original scheme and
     /// satisfy the address policy. Exceeding the limit returns an error.
     pub allowed_redirects: usize,
+    /// Total request timeout, including redirects and reading the response body.
+    /// Defaults to 10 seconds.
+    pub timeout: Duration,
+}
+
+impl Default for StellarTomlResolveOptions {
+    fn default() -> Self {
+        Self {
+            allow_http: false,
+            allow_non_public_addresses: false,
+            allowed_redirects: 0,
+            timeout: Duration::from_secs(10),
+        }
+    }
 }
 
 impl StellarTomlResolveOptions {
@@ -147,8 +161,8 @@ impl StellarToml {
     /// Pass a domain name such as `example.org`, without a scheme, port or path.
     /// Connections are made directly over HTTPS to DNS names that resolve to
     /// public IP addresses. System proxies are not used.
-    /// Redirects are rejected unless explicitly enabled via
-    /// [`Self::resolve_with_options`]. Linked currency files are never fetched.
+    /// The request times out after 10 seconds. Use [`Self::resolve_with_options`]
+    /// to adjust the timeout or enable redirects. Linked currency files are never fetched.
     pub async fn resolve(domain: &str) -> Result<Self, StellarTomlError> {
         Self::resolve_with_options(domain, StellarTomlResolveOptions::default()).await
     }
@@ -216,7 +230,7 @@ fn client_builder(options: StellarTomlResolveOptions) -> ClientBuilder {
             }
             redirect_limit.redirect(attempt)
         }))
-        .timeout(Duration::from_secs(10));
+        .timeout(options.timeout);
     if options.allow_non_public_addresses {
         builder
     } else {

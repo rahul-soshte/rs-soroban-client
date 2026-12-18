@@ -108,6 +108,7 @@ async fn follows_an_allowed_same_scheme_redirect() {
         allow_http: true,
         allow_non_public_addresses: true,
         allowed_redirects: 1,
+        ..Default::default()
     };
     let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
     url.set_port(Some(server.address().port())).unwrap();
@@ -140,6 +141,33 @@ async fn sends_a_user_agent_when_resolving_stellar_toml() {
         .await
         .unwrap();
     assert_eq!(info, StellarToml::parse(SDF).unwrap());
+}
+
+#[tokio::test]
+async fn honors_the_configured_request_timeout() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(WELL_KNOWN_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(SDF)
+                .set_delay(Duration::from_millis(500)),
+        )
+        .mount(&server)
+        .await;
+
+    let options = StellarTomlResolveOptions {
+        allow_http: true,
+        allow_non_public_addresses: true,
+        timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
+    url.set_port(Some(server.address().port())).unwrap();
+    assert!(matches!(
+        resolve_url(client_builder(options).build().unwrap(), url).await,
+        Err(StellarTomlError::Transport(error)) if error.is_timeout()
+    ));
 }
 
 #[tokio::test]
@@ -191,6 +219,7 @@ async fn rejects_an_http_to_https_redirect_in_http_mode() {
         allow_http: true,
         allow_non_public_addresses: true,
         allowed_redirects: 1,
+        ..Default::default()
     };
     let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
     url.set_port(Some(server.address().port())).unwrap();
