@@ -11,7 +11,7 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 use wiremock::{
-    matchers::{method, path},
+    matchers::{header, method, path},
     Mock, MockServer, ResponseTemplate,
 };
 
@@ -108,6 +108,31 @@ async fn follows_an_allowed_same_scheme_redirect() {
         allow_http: true,
         allow_non_public_addresses: true,
         allowed_redirects: 1,
+    };
+    let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
+    url.set_port(Some(server.address().port())).unwrap();
+    let info = resolve_url(client_builder(options).build().unwrap(), url)
+        .await
+        .unwrap();
+    assert_eq!(info, StellarToml::parse(SDF).unwrap());
+}
+
+#[tokio::test]
+async fn sends_a_user_agent_when_resolving_stellar_toml() {
+    let server = MockServer::start().await;
+    let user_agent = format!("soroban-client/{}", env!("CARGO_PKG_VERSION"));
+    Mock::given(method("GET"))
+        .and(path(WELL_KNOWN_PATH))
+        .and(header("user-agent", user_agent.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SDF))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let options = StellarTomlResolveOptions {
+        allow_http: true,
+        allow_non_public_addresses: true,
+        ..Default::default()
     };
     let mut url = stellar_toml_url("localhost", options.scheme()).unwrap();
     url.set_port(Some(server.address().port())).unwrap();

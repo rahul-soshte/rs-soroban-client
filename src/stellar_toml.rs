@@ -198,6 +198,11 @@ fn stellar_toml_url(domain: &str, scheme: &str) -> Result<Url, StellarTomlError>
 fn client_builder(options: StellarTomlResolveOptions) -> ClientBuilder {
     let redirect_limit = Policy::limited(options.allowed_redirects);
     let builder = Client::builder()
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .https_only(!options.allow_http)
         // Proxies can resolve the hostname themselves, bypassing our DNS filter.
         .no_proxy()
