@@ -7,8 +7,13 @@ use soroban_client::{
     address::{Address, AddressTrait},
     contract_client::{CallError, Client},
     contract_spec::{ContractSpec, EventDecodeError},
+    hashing::{HashingBehavior, Sha256Hasher},
     xdr::*,
     Options, Server,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use support::*;
 use wiremock::{matchers::body_partial_json, Mock, MockServer, ResponseTemplate};
@@ -132,6 +137,130 @@ async fn discovery_native_simulation_and_single_simulation_preparation() {
         server.get_contract_sep_claims(CONTRACT).await.unwrap(),
         vec![41, 40, 48]
     );
+}
+
+#[tokio::test]
+async fn discovery_reuses_interfaces_by_hash_and_resolves_upgrades() {
+    let original = interface_wasm();
+    let mut upgraded = original.clone();
+    let metadata_update = wasm(&[("contractmetav0", meta("sep", "99"))]);
+    upgraded.extend_from_slice(&metadata_update[8..]);
+    let original_hash = Hash(Sha256Hasher::hash(&original));
+    let upgraded_hash = Hash(Sha256Hasher::hash(&upgraded));
+
+    let external = Address::contract(&[2; 32]).unwrap();
+    let external_id = external.to_string();
+    let external = external.to_sc_address().unwrap();
+    let owner = Address::contract(&[3; 32])
+        .unwrap()
+        .to_sc_address()
+        .unwrap();
+    let tag = ScString("shared".try_into().unwrap());
+    let tag_key = ScVal::ExecutableTag(tag.clone());
+    let reference = ContractExecutable::ExternalRef(ContractExecutableExternalRef {
+        executable_owner: owner,
+        tag,
+    });
+
+    let mock = MockServer::start().await;
+    let is_upgraded = Arc::new(AtomicBool::new(false));
+    let upgraded_at_rpc = Arc::clone(&is_upgraded);
+    Mock::given(body_partial_json(json!({"method": "getLedgerEntries"})))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let wire_key = body["params"]["keys"][0].as_str().unwrap();
+            let key = LedgerKey::from_xdr_base64(wire_key, Limits::none()).unwrap();
+            let deployed_hash = if upgraded_at_rpc.load(Ordering::Relaxed) {
+                &upgraded_hash
+            } else {
+                &original_hash
+            };
+            let data = match key {
+                LedgerKey::ContractData(key) => {
+                    let val = if key.key == tag_key {
+                        ScVal::Bytes(deployed_hash.0.to_vec().try_into().unwrap())
+                    } else {
+                        assert_eq!(key.key, ScVal::LedgerKeyContractInstance);
+                        let executable = if key.contract == external {
+                            reference.clone()
+                        } else {
+                            ContractExecutable::Wasm(deployed_hash.clone())
+                        };
+                        ScVal::ContractInstance(ScContractInstance {
+                            executable,
+                            storage: None,
+                        })
+                    };
+                    LedgerEntryData::ContractData(ContractDataEntry {
+                        contract: key.contract,
+                        key: key.key,
+                        durability: key.durability,
+                        val,
+                        ..Default::default()
+                    })
+                }
+                LedgerKey::ContractCode(key) => {
+                    assert_eq!(&key.hash, deployed_hash);
+                    let wasm = if key.hash == original_hash {
+                        &original
+                    } else {
+                        &upgraded
+                    };
+                    LedgerEntryData::ContractCode(ContractCodeEntry {
+                        hash: key.hash,
+                        code: wasm.clone().try_into().unwrap(),
+                        ..Default::default()
+                    })
+                }
+                _ => panic!("unexpected discovery key"),
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": 1, "result": {
+                    "latestLedger": 100, "entries": [{
+                        "key": wire_key,
+                        "xdr": data.to_xdr_base64(Limits::none()).unwrap(),
+                        "lastModifiedLedgerSeq": 99
+                    }]
+                }
+            }))
+        })
+        .mount(&mock)
+        .await;
+    let server = Server::new(
+        &mock.uri(),
+        Options {
+            allow_http: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let request_count = || async { mock.received_requests().await.unwrap().len() };
+
+    let first = Client::new(&server, CONTRACT).await.unwrap();
+    assert_eq!(request_count().await, 2);
+    let repeat = Client::new(&server, CONTRACT).await.unwrap();
+    assert_eq!(request_count().await, 3);
+    assert!(std::ptr::eq(first.spec(), repeat.spec()));
+    let shared = Client::new(&server, &external_id).await.unwrap();
+    assert_eq!(request_count().await, 5);
+    assert!(std::ptr::eq(first.spec(), shared.spec()));
+    assert_eq!(shared.contract_id(), external_id);
+
+    // The CAP-85 tag now points at new Wasm, without changing the instance.
+    is_upgraded.store(true, Ordering::Relaxed);
+    let updated = Client::new(&server, &external_id).await.unwrap();
+    assert_eq!(request_count().await, 8);
+    assert_eq!(updated.sep_claims().unwrap(), vec![41, 40, 48, 99]);
+    assert_eq!(first.sep_claims().unwrap(), vec![41, 40, 48]);
+    let upgraded_direct = Client::new(&server, CONTRACT).await.unwrap();
+    assert_eq!(request_count().await, 9);
+    assert!(std::ptr::eq(updated.spec(), upgraded_direct.spec()));
+
+    let server = server.with_discovery_cache_capacity(0);
+    Client::new(&server, CONTRACT).await.unwrap();
+    assert_eq!(request_count().await, 11);
+    Client::new(&server, CONTRACT).await.unwrap();
+    assert_eq!(request_count().await, 13);
 }
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
