@@ -13,6 +13,8 @@ jobs:
         flags: ["--no-default-features", "--no-default-features --features contract-spec", "--no-default-features --features contract-spec-macros"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.93.0"
