@@ -177,7 +177,7 @@ fn expand(input: Input) -> syn::Result<proc_macro2::TokenStream> {
         impl<'s> Client<'s> {
             /// Discover and validate the default deployment through the supplied server.
             pub async fn connect(server: &'s __sdk::Server, network: &str) -> ::core::result::Result<Self, __sdk::contract_spec::SpecError> {
-                Self::new(server, CONTRACT_ID, network).await
+                Self::discover(server, CONTRACT_ID, network).await
             }
         }
     });

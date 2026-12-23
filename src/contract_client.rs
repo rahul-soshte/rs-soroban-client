@@ -197,10 +197,11 @@ pub struct ConfirmedInvocation<T> {
 /// Default time spent waiting for a submitted invocation to confirm.
 pub const DEFAULT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// A contract interface snapshot discovered over RPC.
+/// A client backed by a discovered or caller-supplied contract interface snapshot.
 ///
-/// Recreate the client after upgrading a contract. No global cache is used;
-/// metadata and interface are parsed from the same fetched Wasm.
+/// Use [`Client::verify_spec`] to check the snapshot against the current
+/// deployment. Recreate the client with an updated interface after an
+/// incompatible contract upgrade.
 pub struct Client<'a> {
     server: &'a Server,
     contract_id: String,
@@ -212,12 +213,7 @@ pub struct Client<'a> {
 impl<'a> Client<'a> {
     /// Fetch a contract's Wasm and discover its interface and metadata.
     pub async fn new(server: &'a Server, contract_id: &str) -> Result<Self, SpecError> {
-        let address = Address::new(contract_id)
-            .and_then(|a| a.to_sc_address())
-            .map_err(|e| SpecError::InvalidSpec(e.to_string()))?;
-        if !matches!(address, ScAddress::Contract(_)) {
-            return Err(SpecError::InvalidSpec("expected a contract address".into()));
-        }
+        let address = Self::contract_address(contract_id)?;
         let wasm = server.get_contract_wasm_by_contract_id(contract_id).await?;
         Ok(Self {
             server,
@@ -228,17 +224,59 @@ impl<'a> Client<'a> {
         })
     }
 
+    /// Use a caller-supplied interface without RPC or deployed metadata.
+    ///
+    /// Call [`Client::verify_spec`] to check that the deployment matches it.
+    pub fn from_spec(
+        server: &'a Server,
+        contract_id: &str,
+        spec: ContractSpec,
+    ) -> Result<Self, SpecError> {
+        let address = Self::contract_address(contract_id)?;
+        Ok(Self {
+            server,
+            contract_id: contract_id.into(),
+            address,
+            spec,
+            metadata: ContractMetadata::default(),
+        })
+    }
+
+    /// Check that the current deployment has exactly the same ordered spec entries.
+    ///
+    /// Resolves the current executable, including CAP-85 tags. This checks the
+    /// interface at lookup time; it does not replace the local spec or metadata.
+    pub async fn verify_spec(&self) -> Result<(), SpecError> {
+        let deployed = self.server.get_contract_spec(&self.contract_id).await?;
+        if self.spec.entries() != deployed.entries() {
+            return Err(SpecError::InvalidSpec(
+                "deployed interface differs from the client spec".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn contract_address(contract_id: &str) -> Result<ScAddress, SpecError> {
+        let address = Address::new(contract_id)
+            .and_then(|a| a.to_sc_address())
+            .map_err(|e| SpecError::InvalidSpec(e.to_string()))?;
+        if !matches!(address, ScAddress::Contract(_)) {
+            return Err(SpecError::InvalidSpec("expected a contract address".into()));
+        }
+        Ok(address)
+    }
+
     /// Contract ID used for all invocations.
     pub fn contract_id(&self) -> &str {
         &self.contract_id
     }
 
-    /// The discovered interface, including event specifications.
+    /// The client's interface, including event specifications.
     pub fn spec(&self) -> &ContractSpec {
         &self.spec
     }
 
-    /// Ordered metadata from the same Wasm as the interface.
+    /// Ordered metadata from discovered Wasm, or empty for a caller-supplied spec.
     pub fn metadata(&self) -> &ContractMetadata {
         &self.metadata
     }

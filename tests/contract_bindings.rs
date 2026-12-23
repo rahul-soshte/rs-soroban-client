@@ -128,9 +128,7 @@ async fn submit_signs_once_and_returns_confirmed_not_simulated_value() {
     };
     let (server, mock) = rpc(ScVal::U32(5), WASM).await;
     submission_rpc(&mock, "PENDING", confirmed(10)).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let key = Keypair::random().unwrap();
     let source = Account::new(&key.public_key(), "42").unwrap();
     let result = client
@@ -188,9 +186,7 @@ async fn submit_signed_preserves_fee_bump_and_does_not_simulate() {
     };
     let (server, mock) = rpc(ScVal::U32(5), WASM).await;
     submission_rpc(&mock, "DUPLICATE", confirmed(10)).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let call = client.add(7, 3).unwrap();
     let mut tx = call.prepare(&source).await.unwrap().transaction;
@@ -229,9 +225,7 @@ async fn rejected_submission_does_not_poll_or_resubmit() {
     for status in ["ERROR", "TRY_AGAIN_LATER"] {
         let (server, mock) = rpc(ScVal::U32(5), WASM).await;
         submission_rpc(&mock, status, confirmed(10)).await;
-        let client = native::Client::new(&server, CONTRACT, "test")
-            .await
-            .unwrap();
+        let client = native::Client::new(&server, CONTRACT, "test").unwrap();
         let source = Account::new(ACCOUNT, "0").unwrap();
         let call = client.add(7, 3).unwrap();
         let tx = call.prepare(&source).await.unwrap().transaction;
@@ -263,9 +257,7 @@ async fn rejected_submission_does_not_poll_or_resubmit() {
 async fn confirmation_timeout_preserves_hash_without_resubmission() {
     let (server, mock) = rpc(ScVal::U32(5), WASM).await;
     submission_rpc(&mock, "PENDING", confirmed(10)).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let call = client.add(7, 3).unwrap();
     let tx = call.prepare(&source).await.unwrap().transaction;
@@ -300,9 +292,7 @@ async fn confirmation_timeout_preserves_hash_without_resubmission() {
 #[tokio::test]
 async fn submission_keeps_generated_simulation_errors_and_does_not_send() {
     let (server, mock) = rpc(ScVal::Error(ScError::Contract(7)), WASM).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     assert!(matches!(
         client.add(u32::MAX, 1).unwrap().submit(&source, &[]).await,
@@ -338,9 +328,7 @@ async fn prepared_auth_can_be_inspected_authorized_and_replaced_before_envelope_
         transaction::TransactionBehavior,
     };
     let (server, _mock) = rpc(ScVal::U32(5), WASM).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let mut prepared = client.add(7, 3).unwrap().prepare(&source).await.unwrap();
     assert!(prepared.auth_entries().unwrap().is_empty());
@@ -381,9 +369,7 @@ async fn convenience_submission_refuses_to_sign_soroban_authorizations() {
                     "xdr":ScVal::U32(5).to_xdr_base64(Limits::none()).unwrap()}]
             }
         }))).with_priority(1).mount(&mock).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     assert!(matches!(
         client.add(2, 3).unwrap().submit(&source, &[]).await,
@@ -421,9 +407,7 @@ async fn confirmed_contract_failure_uses_the_generated_error_type() {
     response["status"] = json!("FAILED");
     response["diagnosticEventsXdr"] = json!([diagnostic.to_xdr_base64(Limits::none()).unwrap()]);
     submission_rpc(&mock, "PENDING", response).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let call = client.add(7, 3).unwrap();
     let tx = call.prepare(&source).await.unwrap().transaction;
@@ -446,9 +430,7 @@ async fn confirmation_rpc_failure_keeps_the_submitted_hash() {
         .with_priority(1)
         .mount(&mock)
         .await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let call = client.add(7, 3).unwrap();
     let tx = call.prepare(&source).await.unwrap().transaction;
@@ -470,9 +452,7 @@ async fn confirmation_rpc_failure_keeps_the_submitted_hash() {
 async fn convenience_submission_rejects_public_only_signers_without_panicking() {
     use soroban_client::keypair::{Keypair, KeypairBehavior};
     let (server, mock) = rpc(ScVal::U32(5), WASM).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let public_only = Keypair::from_public_key(ACCOUNT).unwrap();
     assert!(matches!(
@@ -496,6 +476,10 @@ fn wasm_and_xdr_snapshots_match() {
         native::spec().unwrap().entries(),
         snapshot::spec().unwrap().entries()
     );
+    assert_eq!(
+        native::spec().unwrap().to_xdr_bytes().unwrap(),
+        include_bytes!("fixtures/native-client.xdr").as_slice()
+    );
     assert_eq!(native::CONTRACT_ID, CONTRACT);
     assert_eq!(native::types::Color::Green as u32, 7);
     assert_eq!(native::types::ArithmeticFailure::Overflow as u32, 7);
@@ -506,7 +490,7 @@ async fn reserved_method_names_and_keyword_arguments_are_callable() {
     let bytes = include_bytes!("fixtures/bindings-edge-cases.xdr");
     let wasm = support::wasm(&[("contractspecv0", bytes.to_vec())]);
     let (server, _mock) = rpc(ScVal::U32(42), &wasm).await;
-    let client = edge::Client::new(&server, CONTRACT, "test").await.unwrap();
+    let client = edge::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     assert_eq!(
         client
@@ -630,9 +614,7 @@ async fn generated_calls_reuse_the_clients_owned_network_passphrase() {
 
     let (server, _mock) = rpc(ScVal::U32(5), WASM).await;
     let network = String::from("custom network for generated bindings");
-    let client = native::Client::new(&server, CONTRACT, &network)
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, &network).unwrap();
     drop(network);
     assert_eq!(client.network(), "custom network for generated bindings");
     let source = Account::new(ACCOUNT, "0").unwrap();
@@ -659,9 +641,7 @@ async fn generated_calls_reuse_the_clients_owned_network_passphrase() {
 #[tokio::test]
 async fn generated_contract_errors_use_generated_variants() {
     let (server, _mock) = rpc(ScVal::Error(ScError::Contract(7)), WASM).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     assert!(matches!(
         client.add(u32::MAX, 1).unwrap().simulate(&source).await,
@@ -674,9 +654,7 @@ async fn generated_contract_errors_use_generated_variants() {
 #[tokio::test]
 async fn generated_data_uses_existing_converter() {
     let (server, _mock) = rpc(support::error_record_value(), WASM).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let source = Account::new(ACCOUNT, "0").unwrap();
     let record = client
         .error_record()
@@ -706,9 +684,7 @@ async fn generated_data_uses_existing_converter() {
 #[tokio::test]
 async fn generated_events_select_their_declared_name_and_check_emitter() {
     let (server, _mock) = rpc(ScVal::Void, WASM).await;
-    let client = native::Client::new(&server, CONTRACT, "test")
-        .await
-        .unwrap();
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
     let event = ContractEvent {
         contract_id: Some(ContractId(Hash([0; 32]))),
         type_: ContractEventType::Contract,
@@ -742,4 +718,103 @@ async fn different_deployed_interface_is_rejected() {
         native::Client::from_client(inner, "test"),
         Err(SpecError::InvalidSpec(_))
     ));
+    assert!(matches!(
+        native::Client::discover(&server, CONTRACT, "test").await,
+        Err(SpecError::InvalidSpec(_))
+    ));
+}
+
+#[tokio::test]
+async fn local_binding_verification_detects_a_changed_cap85_tag() {
+    fn ledger_entry(key: LedgerKey, data: LedgerEntryData) -> Mock {
+        let key = key.to_xdr_base64(Limits::none()).unwrap();
+        let xdr = data.to_xdr_base64(Limits::none()).unwrap();
+        Mock::given(body_partial_json(json!({
+            "method": "getLedgerEntries", "params": {"keys": [&key]}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "result": {
+                "latestLedger": 100,
+                "entries": [{"key": key, "xdr": xdr, "lastModifiedLedgerSeq": 99}]
+            }
+        })))
+    }
+
+    fn contract_data(contract: ScAddress, key: ScVal, val: ScVal) -> Mock {
+        let durability = ContractDataDurability::Persistent;
+        ledger_entry(
+            LedgerKey::ContractData(LedgerKeyContractData {
+                contract: contract.clone(),
+                key: key.clone(),
+                durability,
+            }),
+            LedgerEntryData::ContractData(ContractDataEntry {
+                contract,
+                key,
+                durability,
+                val,
+                ..Default::default()
+            }),
+        )
+    }
+
+    let mock = MockServer::start().await;
+    let server = Server::new(
+        &mock.uri(),
+        Options {
+            allow_http: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let owner = ScAddress::Contract(ContractId(Hash([9; 32])));
+    let tag = ScString(vec![0xff].try_into().unwrap());
+    contract_data(
+        Address::new(CONTRACT).unwrap().to_sc_address().unwrap(),
+        ScVal::LedgerKeyContractInstance,
+        ScVal::ContractInstance(ScContractInstance {
+            executable: ContractExecutable::ExternalRef(ContractExecutableExternalRef {
+                executable_owner: owner.clone(),
+                tag: tag.clone(),
+            }),
+            storage: None,
+        }),
+    )
+    .mount(&mock)
+    .await;
+    let different_wasm = support::interface_wasm();
+    for (hash, wasm) in [(Hash([1; 32]), WASM), (Hash([2; 32]), &different_wasm)] {
+        ledger_entry(
+            LedgerKey::ContractCode(LedgerKeyContractCode { hash: hash.clone() }),
+            LedgerEntryData::ContractCode(ContractCodeEntry {
+                hash,
+                code: wasm.to_vec().try_into().unwrap(),
+                ..Default::default()
+            }),
+        )
+        .mount(&mock)
+        .await;
+    }
+    let tag_entry = |hash: [u8; 32]| {
+        contract_data(
+            owner.clone(),
+            ScVal::ExecutableTag(tag.clone()),
+            ScVal::Bytes(hash.to_vec().try_into().unwrap()),
+        )
+    };
+
+    let client = native::Client::new(&server, CONTRACT, "test").unwrap();
+    assert!(mock.received_requests().await.unwrap().is_empty());
+    let original = tag_entry([1; 32]).mount_as_scoped(&mock).await;
+    client.verify_spec().await.unwrap();
+    assert_eq!(mock.received_requests().await.unwrap().len(), 3);
+
+    drop(original);
+    tag_entry([2; 32]).mount(&mock).await;
+    assert!(matches!(
+        client.verify_spec().await,
+        Err(SpecError::InvalidSpec(message)) if message.contains("deployed interface differs")
+    ));
+    assert_eq!(mock.received_requests().await.unwrap().len(), 6);
+    assert!(client.add(2, 3).is_ok());
 }
