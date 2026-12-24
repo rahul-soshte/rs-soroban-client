@@ -73,8 +73,7 @@ What to check:
   submission instead of reaching the network. Add the memo the destination
   expects.
 - A failed lookup (for example an RPC error) now also fails the submission.
-- `Error` has a new variant. Exhaustive `match` statements on `Error` need an
-  `AccountRequiresMemo` arm or a `_` arm.
+- `Error` has a new `AccountRequiresMemo` variant. See the `Error` section below.
 
 To keep the 0.7 behavior for a specific submission:
 
@@ -92,6 +91,26 @@ let response = rpc
 Use `rpc.check_memo_required(&tx).await?` to run the check without submitting.
 
 [SEP-29]: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md
+
+## `Error` changes
+
+`Error` is now `#[non_exhaustive]`. A `match` on it outside this crate needs a
+`_` arm, and new variants can be added in later 0.8.x releases without breaking
+your code.
+
+New variants in 0.8.0:
+
+- `AccountRequiresMemo { account_id, operation_index }`: see SEP-29 above.
+- `InvalidAddress(String)`: `get_contract_data` and contract discovery were
+  given an address that cannot be parsed.
+- `AddressNotAllowed(String)`: the address is valid but not allowed there, such
+  as a `G…` or muxed `M…`/`W…` owner, or a key containing a muxed address.
+
+`get_contract_data` and `get_contract_wasm_by_contract_id` used to return
+`ContractDataNotFound` for invalid input. They now return `InvalidAddress` or
+`AddressNotAllowed`, and keep `ContractDataNotFound` for entries that do not
+exist. Code that matched `ContractDataNotFound` to catch bad contract IDs should
+match the new variants too.
 
 ## Generated contract bindings
 

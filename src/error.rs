@@ -12,7 +12,10 @@ pub enum AuthModeError {
 }
 
 /// Possible error types
+///
+/// New variants may be added in minor releases, so matches must include a `_` arm.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Error for invalid RPC URL
     #[error(transparent)]
