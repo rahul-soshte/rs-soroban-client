@@ -1,7 +1,8 @@
 # Migrating soroban-client from 0.7.x to 0.8.0
 
-0.8.0 is an intentional breaking release for transaction parsing and corrected
-base-crate field types. These changes must not be shipped as a `0.7.x` patch.
+0.8.0 is an intentional breaking release for transaction parsing, corrected
+base-crate field types and a new pre-submission memo check. These changes must
+not be shipped as a `0.7.x` patch.
 Protocol compatibility remains Protocol 30.
 
 ```toml
@@ -55,10 +56,56 @@ return type to `Result<ParsedTransaction, TransactionError>` as well.
 Update typed wrappers and struct literals accordingly. Detailed conversion
 examples are in the base crate's `MIGRATION.md`.
 
+## Memo-required destinations (SEP-29)
+
+`Server::send_transaction` now checks [SEP-29] before submitting. If the
+transaction has no memo and pays or merges into a non-muxed `G…` account, the
+client reads those accounts' `config.memo_required` flags in one extra
+`getLedgerEntries` call. If any flag is `"1"`, the transaction is not sent and
+`Error::AccountRequiresMemo { account_id, operation_index }` is returned.
+Transactions with a memo, muxed `M…` destinations, or no payment, path payment
+or account merge operations skip the lookup. For fee bumps, the inner
+transaction is checked.
+
+What to check:
+
+- Payments to exchanges or custodians without a memo now fail before
+  submission instead of reaching the network. Add the memo the destination
+  expects.
+- A failed lookup (for example an RPC error) now also fails the submission.
+- `Error` has a new variant. Exhaustive `match` statements on `Error` need an
+  `AccountRequiresMemo` arm or a `_` arm.
+
+To keep the 0.7 behavior for a specific submission:
+
+```rust,ignore
+use soroban_client::SendTransactionOptions;
+
+let response = rpc
+    .send_transaction_with_options(
+        &tx,
+        SendTransactionOptions { skip_memo_required_check: true },
+    )
+    .await?;
+```
+
+Use `rpc.check_memo_required(&tx).await?` to run the check without submitting.
+
+[SEP-29]: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0029.md
+
+## Generated contract bindings
+
+If you used `contract_bindings!` from a pre-release build, the generated
+`Client::new()` is now synchronous and uses the embedded spec without an RPC
+call. The previous behavior, which fetches the deployed interface and rejects a
+mismatch, is `Client::discover()`. Call `client.verify_spec().await?` to check
+a client created with `new()` against the current deployment. See
+`docs/contract-client.md`.
+
 ## What ordinary callers can keep
 
 Existing ordinary construction, signing and `send_transaction(tx)` calls still
-work. Submission now accepts `Transaction`, `FeeBumpTransaction` and
+compile, subject to the memo check above. Submission now accepts `Transaction`, `FeeBumpTransaction` and
 `ParsedTransaction`, owned or by shared reference. `TransactionEnvelopeSource` is
 the new public submission conversion interface. Construction errors are exposed
 as `transaction::FeeBumpError`.
