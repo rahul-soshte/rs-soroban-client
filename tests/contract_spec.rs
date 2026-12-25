@@ -510,3 +510,40 @@ fn leaf_values_follow_their_declared_type() {
     assert!(spec.decode::<String>(&invalid, &T::String).is_err());
     assert!(spec.decode::<u32>(&ScVal::U64(1), &T::U32).is_err());
 }
+
+#[test]
+fn missing_types_under_maps_and_results_fail_only_when_reached() {
+    use ScSpecTypeDef as T;
+    let result = T::Result(Box::new(ScSpecTypeResult {
+        ok_type: Box::new(T::U32),
+        error_type: Box::new(udt("MissingError")),
+    }));
+    let map = T::Map(Box::new(ScSpecTypeMap {
+        key_type: Box::new(T::Symbol),
+        value_type: Box::new(udt("Missing")),
+    }));
+    let spec = ContractSpec::new(entries()).unwrap();
+
+    // An Ok value never reaches the error type, as `contract_error` allows.
+    assert_eq!(
+        spec.decode::<serde_json::Value>(&ScVal::U32(1), &result)
+            .unwrap(),
+        serde_json::json!({"Ok": 1})
+    );
+    let err = ScVal::Error(ScError::Contract(1));
+    assert!(matches!(
+        spec.decode::<serde_json::Value>(&err, &result),
+        Err(SpecError::MissingEntry(name)) if name == "MissingError"
+    ));
+
+    let empty = std::collections::BTreeMap::<String, u32>::new();
+    assert_eq!(
+        spec.encode(&empty, &map).unwrap(),
+        ScVal::Map(Some(ScMap::default()))
+    );
+    let one = std::collections::BTreeMap::from([("k".to_string(), 1u32)]);
+    assert!(matches!(
+        spec.encode(&one, &map),
+        Err(SpecError::MissingEntry(name)) if name == "Missing"
+    ));
+}

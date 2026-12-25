@@ -170,16 +170,12 @@ fn check_type(
         return Err(ReferenceError::Nesting);
     }
     match ty {
+        // Map and Result children are resolved only when a value reaches them:
+        // an empty map, or an Ok value whose error type is not in the spec
+        // (which `contract_error` tolerates), still converts.
+        Type::Map(_) | Type::Result(_) => Ok(()),
         Type::Option(t) => check_type(&t.value_type, depth + 1, resolve),
         Type::Vec(t) => check_type(&t.element_type, depth + 1, resolve),
-        Type::Map(t) => {
-            check_type(&t.key_type, depth + 1, resolve)?;
-            check_type(&t.value_type, depth + 1, resolve)
-        }
-        Type::Result(t) => {
-            check_type(&t.ok_type, depth + 1, resolve)?;
-            check_type(&t.error_type, depth + 1, resolve)
-        }
         Type::Tuple(t) => t
             .value_types
             .iter()
