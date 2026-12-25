@@ -15,7 +15,7 @@ quote = "1"
 syn = { version = "2", features = ["full"] }
 proc-macro-crate = "3"
 heck = "0.5"
-soroban-spec = "=30.0.0-rc.1"
-stellar-xdr = { version = "=30.0.0", features = ["std"] }
+soroban-spec = "30.0.0"
+stellar-xdr = { version = "30.0.0", features = ["std"] }
 stellar-strkey = "1"
 wasmparser = "0.116.1"
