@@ -470,3 +470,43 @@ fn rejects_duplicate_spec_sections_and_muxed_plain_addresses() {
     assert!(spec.encode(&muxed, &ScSpecTypeDef::Address).is_err());
     roundtrip(muxed.to_string(), ScSpecTypeDef::MuxedAddress);
 }
+
+#[test]
+fn leaf_values_follow_their_declared_type() {
+    use ScSpecTypeDef as T;
+    let spec = ContractSpec::new(entries()).unwrap();
+    let account = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
+    let contract = "CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE";
+    roundtrip(true, T::Bool);
+    roundtrip(u32::MAX, T::U32);
+    roundtrip(i32::MIN, T::I32);
+    roundtrip(u64::MAX, T::U64);
+    roundtrip(i64::MIN, T::I64);
+    roundtrip("héllo".to_string(), T::String);
+    roundtrip("transfer".to_string(), T::Symbol);
+    roundtrip(vec![0u8, 255], T::Bytes);
+    roundtrip(account.to_string(), T::Address);
+    roundtrip(contract.to_string(), T::Address);
+    roundtrip(Color::Blue, udt("Color"));
+
+    let bytes4 = T::BytesN(ScSpecTypeBytesN { n: 4 });
+    assert_eq!(
+        spec.encode(&"deadbeef", &bytes4).unwrap(),
+        ScVal::Bytes(ScBytes(vec![0xde, 0xad, 0xbe, 0xef].try_into().unwrap()))
+    );
+    assert!(spec.encode(&"dead", &bytes4).is_err());
+    assert!(spec.encode(&"a".repeat(33), &T::Symbol).is_err());
+    assert!(spec.encode(&(u32::MAX as u64 + 1), &T::U32).is_err());
+    assert!(spec.encode(&"5", &T::U32).is_err());
+    assert!(spec.encode(&"GABC", &T::Address).is_err());
+
+    // An explicit ScVal is accepted only by Val, never in place of another type.
+    let tagged = serde_json::json!({"u32": 5});
+    for ty in [T::Bool, T::U32, T::String, T::Symbol, T::MuxedAddress] {
+        assert!(spec.encode(&tagged, &ty).is_err(), "{ty:?}");
+    }
+
+    let invalid = ScVal::String(ScString(vec![0xff].try_into().unwrap()));
+    assert!(spec.decode::<String>(&invalid, &T::String).is_err());
+    assert!(spec.decode::<u32>(&ScVal::U64(1), &T::U32).is_err());
+}

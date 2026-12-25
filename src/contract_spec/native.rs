@@ -1,5 +1,6 @@
-//! Preserve wide integers, native maps, results, errors and explicit ScVal tags at the Serde boundary.
-//! Other subtrees are delegated to upstream JSON conversion.
+//! Convert between Serde values and contract values according to a SEP-48 type.
+//! Wide integers, native maps, results, errors and explicit ScVal tags are
+//! preserved at the Serde boundary.
 
 use std::{collections::BTreeMap, num::ParseIntError, str::FromStr};
 
@@ -7,7 +8,8 @@ use ethnum::{I256, U256};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_content::{Data, Number};
 use stellar_baselib::xdr::{
-    Int256Parts, ScError, ScMap, ScMapEntry, ScSpecTypeDef as T, UInt256Parts, Validate,
+    Duration, Int256Parts, ScAddress, ScBytes, ScError, ScMap, ScMapEntry, ScSpecTypeDef as T,
+    ScString, ScSymbol, TimePoint, UInt256Parts, Validate,
 };
 
 use super::{conversion, ContractSpec, ScSpecEntry, ScSpecUdtUnionCaseV0, ScVal, SpecError};
@@ -118,6 +120,91 @@ fn integer<N: DeserializeOwned + FromStr<Err = ParseIntError>>(
             .coerce_numbers()
             .deserialize()
             .map_err(|e| conversion(e.to_string())),
+    }
+}
+
+// Integers of at most 64 bits. Strings are rejected: unlike the wide types,
+// these always have an exact Serde number representation.
+fn small_integer<N: TryFrom<i128>>(value: Value) -> Result<N, SpecError> {
+    let Value::Number(number) = value else {
+        return Err(conversion("expected an integer"));
+    };
+    let n = match number {
+        Number::I8(n) => i128::from(n),
+        Number::U8(n) => i128::from(n),
+        Number::I16(n) => i128::from(n),
+        Number::U16(n) => i128::from(n),
+        Number::I32(n) => i128::from(n),
+        Number::U32(n) => i128::from(n),
+        Number::I64(n) => i128::from(n),
+        Number::U64(n) => i128::from(n),
+        Number::I128(n) => n,
+        Number::U128(n) => i128::try_from(n).map_err(|e| conversion(e.to_string()))?,
+        _ => return Err(conversion("floating-point contract values are unsupported")),
+    };
+    N::try_from(n).map_err(|_| conversion("integer out of range for its declared type"))
+}
+
+fn text(value: Value) -> Result<String, SpecError> {
+    match value {
+        Value::String(text) => Ok(text.into_owned()),
+        _ => Err(conversion("expected a string")),
+    }
+}
+
+fn utf8(bytes: &[u8]) -> Result<Value, SpecError> {
+    std::str::from_utf8(bytes)
+        .map(|text| Value::String(text.to_owned().into()))
+        .map_err(|_| conversion("contract string is not valid UTF-8"))
+}
+
+pub(super) fn symbol(name: String) -> Result<ScVal, SpecError> {
+    Ok(ScVal::Symbol(ScSymbol(
+        name.into_bytes()
+            .try_into()
+            .map_err(|_| conversion("symbol exceeds 32 bytes"))?,
+    )))
+}
+
+// Hex strings or byte sequences (Serde byte arrays are simplified into the latter).
+fn bytes(value: Value, ty: &T) -> Result<ScVal, SpecError> {
+    let bytes = match value {
+        Value::String(text) => hex::decode(text.as_ref()).map_err(|e| conversion(e.to_string()))?,
+        Value::Seq(items) => items
+            .into_iter()
+            .map(|item| small_integer::<u8>(item).map_err(|_| conversion("invalid byte")))
+            .collect::<Result<_, _>>()?,
+        _ => {
+            return Err(conversion(
+                "expected bytes as a hex string or byte sequence",
+            ))
+        }
+    };
+    if let T::BytesN(n) = ty {
+        if bytes.len() != n.n as usize {
+            return Err(conversion("fixed byte length mismatch"));
+        }
+    }
+    Ok(ScVal::Bytes(ScBytes(bytes.try_into().map_err(
+        |e: stellar_baselib::xdr::Error| conversion(e.to_string()),
+    )?)))
+}
+
+fn address(text: &str, ty: &T) -> Result<ScVal, SpecError> {
+    let address: ScAddress = text
+        .parse()
+        .map_err(|_| conversion("expected an account or contract strkey"))?;
+    match address {
+        ScAddress::Account(_) | ScAddress::Contract(_) => Ok(ScVal::Address(address)),
+        ScAddress::MuxedAccount(_) | ScAddress::MuxedContract(_)
+            if matches!(ty, T::MuxedAddress) =>
+        {
+            Ok(ScVal::Address(address))
+        }
+        ScAddress::MuxedAccount(_) | ScAddress::MuxedContract(_) => Err(conversion(
+            "muxed address is not allowed by the address type",
+        )),
+        _ => Err(conversion("expected an account or contract strkey")),
     }
 }
 
@@ -248,8 +335,7 @@ fn union(value: Value) -> Result<(String, Option<Value>), SpecError> {
 
 impl ContractSpec {
     // Shared-prefix event candidates routinely have different types. Reject
-    // mismatches before upstream conversion, whose panic paths would abort an
-    // application built with panic=abort rather than yield a conversion error.
+    // mismatches by wire type alone, before any value conversion.
     pub(super) fn check_wire_type(
         &self,
         value: &ScVal,
@@ -434,12 +520,34 @@ impl ContractSpec {
         depth: usize,
     ) -> Result<ScVal, SpecError> {
         nesting(depth)?;
-        let (native, udt) = self.bridge(ty)?;
-        if !native {
-            return self.encode_json(to_json(value, depth)?, ty);
-        }
+        let udt = self.resolve(ty)?;
         let encode = |v, t: &T| self.encode_native(v, t, depth + 1);
         match ty {
+            T::Void => {
+                if value != Value::Unit {
+                    return Err(conversion("expected unit"));
+                }
+                Ok(ScVal::Void)
+            }
+            T::Bool => match value {
+                Value::Bool(v) => Ok(ScVal::Bool(v)),
+                _ => Err(conversion("expected a bool")),
+            },
+            T::U32 => small_integer(value).map(ScVal::U32),
+            T::I32 => small_integer(value).map(ScVal::I32),
+            T::U64 => small_integer(value).map(ScVal::U64),
+            T::I64 => small_integer(value).map(ScVal::I64),
+            T::Timepoint => small_integer(value).map(|n| ScVal::Timepoint(TimePoint(n))),
+            T::Duration => small_integer(value).map(|n| ScVal::Duration(Duration(n))),
+            T::String => Ok(ScVal::String(ScString(
+                text(value)?
+                    .into_bytes()
+                    .try_into()
+                    .map_err(|e: stellar_baselib::xdr::Error| conversion(e.to_string()))?,
+            ))),
+            T::Symbol => symbol(text(value)?),
+            T::Bytes | T::BytesN(_) => bytes(value, ty),
+            T::Address | T::MuxedAddress => address(&text(value)?, ty),
             T::I128 => integer::<i128>(value).map(ScVal::from),
             T::U128 => integer::<u128>(value).map(ScVal::from),
             T::I256 => {
@@ -551,7 +659,21 @@ impl ContractSpec {
                     .map(|(v, t)| encode(v, t))
                     .collect::<Result<_, _>>()?,
             ),
-            T::Udt(_) => match udt.expect("bridge resolves UDT references") {
+            T::Udt(_) => match udt.expect("resolve returns UDT definitions") {
+                ScSpecEntry::UdtEnumV0(e) => {
+                    let case = match value {
+                        Value::String(name) => e
+                            .cases
+                            .iter()
+                            .find(|c| c.name.as_slice() == name.as_bytes()),
+                        number @ Value::Number(_) => small_integer::<u32>(number)
+                            .ok()
+                            .and_then(|n| e.cases.iter().find(|c| c.value == n)),
+                        _ => None,
+                    }
+                    .ok_or_else(|| conversion("unknown enum variant"))?;
+                    Ok(ScVal::U32(case.value))
+                }
                 ScSpecEntry::UdtErrorEnumV0(e) => {
                     let Value::String(name) = value else {
                         return Err(conversion("expected a declared error variant name"));
@@ -603,10 +725,7 @@ impl ContractSpec {
                                         conversion(format!("missing field {name}"))
                                     })?;
                                     Ok(ScMapEntry {
-                                        key: self.encode_json(
-                                            serde_json::Value::String(name),
-                                            &T::Symbol,
-                                        )?,
+                                        key: symbol(name)?,
                                         val: encode(v, &f.type_)?,
                                     })
                                 })
@@ -626,8 +745,7 @@ impl ContractSpec {
                             }
                         })
                         .ok_or_else(|| conversion("unknown union variant"))?;
-                    let mut values =
-                        vec![self.encode_json(serde_json::Value::String(name), &T::Symbol)?];
+                    let mut values = vec![symbol(name)?];
                     match (case, payload) {
                         (ScSpecUdtUnionCaseV0::VoidV0(_), None) => (),
                         (ScSpecUdtUnionCaseV0::TupleV0(c), Some(payload)) => {
@@ -648,9 +766,10 @@ impl ContractSpec {
                     }
                     wire_vec(values)
                 }
-                _ => Err(conversion("expected a container type")),
+                ScSpecEntry::FunctionV0(_) | ScSpecEntry::EventV0(_) => {
+                    Err(conversion("expected a type definition"))
+                }
             },
-            _ => Err(conversion("expected a container type")),
         }
     }
 
@@ -661,12 +780,50 @@ impl ContractSpec {
         depth: usize,
     ) -> Result<Value, SpecError> {
         nesting(depth)?;
-        let (native, udt) = self.bridge(ty)?;
-        if !native {
-            return self.restore_options(from_json(self.decode_json(value, ty)?)?, ty, depth);
-        }
+        let udt = self.resolve(ty)?;
         let decode = |v, t: &T| self.decode_native(v, t, depth + 1);
+        let mismatch = || conversion("value does not match its declared wire type");
         match ty {
+            T::Void
+            | T::Bool
+            | T::U32
+            | T::I32
+            | T::U64
+            | T::I64
+            | T::Timepoint
+            | T::Duration
+            | T::String
+            | T::Symbol
+            | T::Bytes
+            | T::BytesN(_)
+            | T::Address
+            | T::MuxedAddress => match (ty, value) {
+                (T::Void, ScVal::Void) => Ok(Value::Unit),
+                (T::Bool, ScVal::Bool(v)) => Ok(Value::Bool(*v)),
+                (T::U32, ScVal::U32(n)) => Ok(Value::from(i128::from(*n))),
+                (T::I32, ScVal::I32(n)) => Ok(Value::from(i128::from(*n))),
+                (T::U64, ScVal::U64(n)) => Ok(Value::from(i128::from(*n))),
+                (T::I64, ScVal::I64(n)) => Ok(Value::from(i128::from(*n))),
+                (T::Timepoint, ScVal::Timepoint(n)) => Ok(Value::from(i128::from(n.0))),
+                (T::Duration, ScVal::Duration(n)) => Ok(Value::from(i128::from(n.0))),
+                (T::String, ScVal::String(s)) => utf8(s.as_slice()),
+                (T::Symbol, ScVal::Symbol(s)) => utf8(s.as_slice()),
+                (T::Bytes, ScVal::Bytes(b)) => Ok(Value::Seq(
+                    b.iter().map(|b| Value::from(i128::from(*b))).collect(),
+                )),
+                (T::BytesN(n), ScVal::Bytes(b)) if b.len() == n.n as usize => Ok(Value::Seq(
+                    b.iter().map(|b| Value::from(i128::from(*b))).collect(),
+                )),
+                (
+                    T::Address | T::MuxedAddress,
+                    ScVal::Address(a @ (ScAddress::Account(_) | ScAddress::Contract(_))),
+                )
+                | (
+                    T::MuxedAddress,
+                    ScVal::Address(a @ (ScAddress::MuxedAccount(_) | ScAddress::MuxedContract(_))),
+                ) => Ok(Value::String(a.to_string().into())),
+                _ => Err(mismatch()),
+            },
             T::I128 | T::U128 | T::I256 | T::U256 => match (ty, value) {
                 (T::I128, ScVal::I128(parts)) => Ok(Value::from(i128::from(parts))),
                 (T::U128, ScVal::U128(parts)) => Ok(Value::from(u128::from(parts))),
@@ -744,7 +901,18 @@ impl ContractSpec {
                     .map(|(v, t)| decode(v, t))
                     .collect::<Result<_, _>>()?,
             )),
-            T::Udt(_) => match udt.expect("bridge resolves UDT references") {
+            T::Udt(_) => match udt.expect("resolve returns UDT definitions") {
+                ScSpecEntry::UdtEnumV0(e) => {
+                    let ScVal::U32(code) = value else {
+                        return Err(mismatch());
+                    };
+                    let case = e
+                        .cases
+                        .iter()
+                        .find(|c| c.value == *code)
+                        .ok_or_else(|| conversion("unknown enum code"))?;
+                    Ok(Value::String(case.name.to_utf8_string_lossy().into()))
+                }
                 ScSpecEntry::UdtErrorEnumV0(e) => {
                     let ScVal::Error(ScError::Contract(code)) = value else {
                         return Err(conversion("expected a contract error value"));
@@ -825,9 +993,10 @@ impl ContractSpec {
                         _ => Err(conversion("union payload arity mismatch")),
                     }
                 }
-                _ => Err(conversion("expected a container type")),
+                ScSpecEntry::FunctionV0(_) | ScSpecEntry::EventV0(_) => {
+                    Err(conversion("expected a type definition"))
+                }
             },
-            _ => Err(conversion("expected a container type")),
         }
     }
 
@@ -840,115 +1009,16 @@ impl ContractSpec {
                 T::Bool | T::U32 | T::I32 | T::U64 | T::I64 | T::Timepoint | T::Duration
             ) {
                 let json = serde_json::from_str(text).map_err(|e| conversion(e.to_string()))?;
-                return self.encode_json(json, ty);
+                return self.encode_native(from_json(json)?, ty, depth);
             }
             if let T::Udt(t) = ty {
                 if matches!(self.udt(t.name.as_slice())?, ScSpecEntry::UdtEnumV0(_)) {
                     if let Ok(number) = text.parse::<u32>() {
-                        return self.encode_json(serde_json::Value::from(number), ty);
+                        return self.encode_native(Value::from(number), ty, depth);
                     }
                 }
             }
         }
         self.encode_native(value, ty, depth)
-    }
-
-    // JSON null is ambiguous to a general Serde buffer. Restore Option(None)
-    // using the spec, including in struct/union leaves delegated to JSON.
-    fn restore_options(&self, value: Value, ty: &T, depth: usize) -> Result<Value, SpecError> {
-        nesting(depth)?;
-        let restore = |v, t: &T| self.restore_options(v, t, depth + 1);
-        match ty {
-            T::Option(t) => Ok(Value::Option(if value == Value::Unit {
-                None
-            } else {
-                Some(Box::new(restore(value, &t.value_type)?))
-            })),
-            T::Result(t) => restore(value, &t.ok_type),
-            T::Vec(t) => {
-                let Value::Seq(values) = value else {
-                    return Err(conversion("expected a vector"));
-                };
-                Ok(Value::Seq(
-                    values
-                        .into_iter()
-                        .map(|v| restore(v, &t.element_type))
-                        .collect::<Result<_, _>>()?,
-                ))
-            }
-            T::Tuple(t) => Ok(Value::Seq(
-                sequence(value, t.value_types.len())?
-                    .into_iter()
-                    .zip(t.value_types.iter())
-                    .map(|(v, t)| restore(v, t))
-                    .collect::<Result<_, _>>()?,
-            )),
-            T::Udt(t) => match self.udt(t.name.as_slice())? {
-                ScSpecEntry::UdtStructV0(s) => {
-                    if s.fields.first().is_some_and(|f| f.name.as_slice() == b"0") {
-                        if s.fields.len() == 1 {
-                            return restore(value, &s.fields[0].type_);
-                        }
-                        Ok(Value::Seq(
-                            sequence(value, s.fields.len())?
-                                .into_iter()
-                                .zip(s.fields.iter())
-                                .map(|(v, f)| restore(v, &f.type_))
-                                .collect::<Result<_, _>>()?,
-                        ))
-                    } else {
-                        let Value::Map(values) = value else {
-                            return Err(conversion("expected named struct fields"));
-                        };
-                        let mut fields = named_fields(values)?;
-                        Ok(Value::Map(
-                            s.fields
-                                .iter()
-                                .map(|f| {
-                                    let name = f.name.to_utf8_string_lossy();
-                                    let value = fields
-                                        .remove(&name)
-                                        .ok_or_else(|| conversion("missing struct field"))?;
-                                    Ok((Value::String(name.into()), restore(value, &f.type_)?))
-                                })
-                                .collect::<Result<_, SpecError>>()?,
-                        ))
-                    }
-                }
-                ScSpecEntry::UdtUnionV0(u) => {
-                    let (name, payload) = union(value)?;
-                    if let Some(payload) = payload {
-                        let c = u
-                            .cases
-                            .iter()
-                            .find_map(|c| match c {
-                                ScSpecUdtUnionCaseV0::TupleV0(c)
-                                    if c.name.as_slice() == name.as_bytes() =>
-                                {
-                                    Some(c)
-                                }
-                                _ => None,
-                            })
-                            .ok_or_else(|| conversion("unknown union variant"))?;
-                        let payload = if c.type_.len() == 1 {
-                            restore(payload, &c.type_[0])?
-                        } else {
-                            Value::Seq(
-                                sequence(payload, c.type_.len())?
-                                    .into_iter()
-                                    .zip(c.type_.iter())
-                                    .map(|(v, t)| restore(v, t))
-                                    .collect::<Result<_, _>>()?,
-                            )
-                        };
-                        Ok(Value::Map(vec![(Value::String(name.into()), payload)]))
-                    } else {
-                        Ok(Value::String(name.into()))
-                    }
-                }
-                _ => Ok(value),
-            },
-            _ => Ok(value),
-        }
     }
 }

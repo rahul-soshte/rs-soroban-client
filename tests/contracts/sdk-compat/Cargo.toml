@@ -1,0 +1,16 @@
+[package]
+name = "sdk-compat"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# A workspace with a contract and an off-chain crate that uses soroban-client.
+# No lockfile is kept: CI resolves the newest soroban-sdk 30.x on every run,
+# so a dependency the SDK cannot share fails here first.
+[dependencies]
+soroban-sdk = "30"
+
+[dev-dependencies]
+soroban-sdk = { version = "30", features = ["testutils"] }
+soroban-client = { path = "../../..", features = ["contract-spec-macros"] }
+serde = { version = "1", features = ["derive"] }

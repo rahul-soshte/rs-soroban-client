@@ -27,6 +27,35 @@ jobs:
       - if: contains(matrix.flags, 'contract-spec-macros')
         run: cargo test --manifest-path tests/contracts/bindings-consumer/Cargo.toml
 
+  # A crate depending on both soroban-sdk and soroban-client must resolve with
+  # the newest soroban-sdk release, not only with some older compatible one.
+  sdk-compat:
+    runs-on: ubuntu-latest
+    env:
+      # Keep in step with tests/contracts/sdk-compat/Cargo.toml.
+      SDK_MAJOR: "30"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+      - name: Resolve the newest soroban-sdk release alongside the client
+        working-directory: tests/contracts/sdk-compat
+        run: |
+          latest=$(curl -sf https://index.crates.io/so/ro/soroban-sdk | python3 -c '
+          import json, re, sys
+          major = sys.argv[1]
+          versions = [json.loads(line) for line in sys.stdin if line.strip()]
+          final = [v["vers"] for v in versions if not v["yanked"] and re.fullmatch(major + r"\.\d+\.\d+", v["vers"])]
+          print(max(final, key=lambda v: tuple(map(int, v.split(".")))))
+          ' "$SDK_MAJOR")
+          echo "Newest soroban-sdk $SDK_MAJOR.x: $latest"
+          cargo generate-lockfile
+          cargo update -p soroban-sdk --precise "$latest"
+      - run: cargo test --manifest-path tests/contracts/sdk-compat/Cargo.toml
+
   fixture:
     runs-on: ubuntu-latest
     steps:

@@ -7,15 +7,14 @@
 use std::io::Cursor;
 
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
 use stellar_baselib::xdr::{
     Limited, Limits, ReadXdr, ScMetaEntry, ScSpecEntry, ScSpecFunctionV0, ScSpecTypeDef,
     ScSpecUdtUnionCaseV0, ScVal, WriteXdr,
 };
 
-mod bridge;
 mod events;
 mod native;
+mod udt;
 
 pub use events::{EventDecodeError, EventRef};
 
@@ -120,8 +119,10 @@ impl ContractMetadata {
 #[derive(Clone)]
 pub struct ContractSpec {
     entries: Vec<ScSpecEntry>,
-    tools: soroban_spec_tools::Spec,
-    udts: bridge::UdtIndex,
+    // User-defined types in entry order, with named struct fields sorted into
+    // wire (map key) order.
+    wire: Vec<ScSpecEntry>,
+    udts: udt::UdtIndex,
     events: events::EventIndex,
 }
 
@@ -192,16 +193,15 @@ impl ContractSpec {
                 return Err(SpecError::InvalidSpec("duplicate interface entry".into()));
             }
         }
-        // Conversion only needs types. Avoid upstream's shared-name lookup
-        // confusing a function/event with a type in a separate namespace.
-        let mut wire_entries: Vec<_> = entries
+        // Conversion only needs types, which have a namespace of their own.
+        let mut wire: Vec<_> = entries
             .iter()
             .filter(|e| !matches!(e, ScSpecEntry::FunctionV0(_) | ScSpecEntry::EventV0(_)))
             .cloned()
             .collect();
-        // Upstream decodes named structs by zipping fields with the sorted wire
-        // map. Sort only its private copy; preserve the public declaration order.
-        for entry in &mut wire_entries {
+        // Wire validation matches named struct fields against the sorted wire
+        // map. Sort only the private copy; preserve the public declaration order.
+        for entry in &mut wire {
             if let ScSpecEntry::UdtStructV0(s) = entry {
                 if s.fields.iter().any(|f| f.name.as_slice() == b"0") {
                     if !s
@@ -234,11 +234,10 @@ impl ContractSpec {
             }
         }
         Ok(Self {
-            udts: bridge::UdtIndex::new(&entries),
+            udts: udt::UdtIndex::new(&entries),
             events: events::EventIndex::new(&entries),
             entries,
-            // The wire entries are already owned; Spec::new would clone them.
-            tools: soroban_spec_tools::Spec(Some(wire_entries)),
+            wire,
         })
     }
 
@@ -303,14 +302,6 @@ impl ContractSpec {
         self.encode_native(native::serialize(value)?, ty, 0)
     }
 
-    fn encode_json(&self, value: Value, ty: &ScSpecTypeDef) -> Result<ScVal, SpecError> {
-        if let ScSpecTypeDef::Result(inner) = ty {
-            return self.encode_json(value, &inner.ok_type);
-        }
-        let value = self.normalize(value, ty, false, 0)?;
-        upstream(|| self.tools.from_json(&value, ty))
-    }
-
     /// Decode a value into an ordinary Rust value.
     ///
     /// Use Rust `i128` and `u128` to preserve the full integer range. Decoding
@@ -349,17 +340,6 @@ impl ContractSpec {
         Ok(native)
     }
 
-    fn decode_json(&self, value: &ScVal, ty: &ScSpecTypeDef) -> Result<Value, SpecError> {
-        let json = upstream(|| self.tools.xdr_to_json(value, ty))?;
-        // Reject truncated containers, missing fields, invalid discriminants,
-        // wrong wire tags, and other lossy upstream conversions.
-        let native = self.normalize(json, ty, true, 0)?;
-        if self.encode_json(native.clone(), ty)? != *value {
-            return Err(conversion("result does not match the declared wire type"));
-        }
-        Ok(native)
-    }
-
     /// Decode the successful output of a named function. Contract errors must
     /// be handled separately before calling this method.
     pub fn decode_result<T: DeserializeOwned>(
@@ -375,243 +355,6 @@ impl ContractSpec {
         };
         self.decode(value, ty)
     }
-
-    // Adapt only the Serde shapes delegated to upstream JSON conversion.
-    fn normalize(
-        &self,
-        value: Value,
-        ty: &ScSpecTypeDef,
-        decode: bool,
-        depth: usize,
-    ) -> Result<Value, SpecError> {
-        use ScSpecTypeDef as T;
-        if depth > 100 {
-            return Err(conversion("value nesting exceeds 100"));
-        }
-        let recurse = |v, t: &T| self.normalize(v, t, decode, depth + 1);
-        match ty {
-            T::Void => {
-                if decode && value.is_null() {
-                    Ok(value)
-                } else if !decode && value.is_null() {
-                    Ok(Value::String("void".into()))
-                } else {
-                    Err(conversion("expected unit"))
-                }
-            }
-            T::Timepoint | T::Duration => {
-                let number = value
-                    .as_u64()
-                    .ok_or_else(|| conversion("expected seconds as u64"))?;
-                if decode {
-                    Ok(Value::from(number))
-                } else if matches!(ty, T::Timepoint) {
-                    Ok(serde_json::json!({"timepoint": number}))
-                } else {
-                    Ok(serde_json::json!({"duration": number}))
-                }
-            }
-            T::Address | T::MuxedAddress => {
-                let address = upstream(|| soroban_spec_tools::from_json_primitives(&value, ty))?;
-                if matches!(ty, T::Address)
-                    && !matches!(
-                        address,
-                        ScVal::Address(
-                            stellar_baselib::xdr::ScAddress::Account(_)
-                                | stellar_baselib::xdr::ScAddress::Contract(_)
-                        )
-                    )
-                {
-                    return Err(conversion(
-                        "muxed address is not allowed by the address type",
-                    ));
-                }
-                Ok(value)
-            }
-            T::Option(inner) => {
-                if value.is_null() {
-                    Ok(value)
-                } else {
-                    recurse(value, &inner.value_type)
-                }
-            }
-            T::Result(inner) => recurse(value, &inner.ok_type),
-            T::Vec(inner) => {
-                let Value::Array(values) = value else {
-                    return Err(conversion("expected a vector"));
-                };
-                Ok(Value::Array(
-                    values
-                        .into_iter()
-                        .map(|v| recurse(v, &inner.element_type))
-                        .collect::<Result<_, _>>()?,
-                ))
-            }
-            T::Tuple(inner) => {
-                let Value::Array(values) = value else {
-                    return Err(conversion("expected a tuple"));
-                };
-                if values.len() != inner.value_types.len() {
-                    return Err(conversion("tuple arity mismatch"));
-                }
-                Ok(Value::Array(
-                    values
-                        .into_iter()
-                        .zip(inner.value_types.iter())
-                        .map(|(v, t)| recurse(v, t))
-                        .collect::<Result<_, _>>()?,
-                ))
-            }
-            T::Bytes | T::BytesN(_) => {
-                let bytes = match &value {
-                    Value::String(s) => hex::decode(s).map_err(|e| conversion(e.to_string()))?,
-                    Value::Array(items) => items
-                        .iter()
-                        .map(|v| {
-                            v.as_u64()
-                                .and_then(|n| u8::try_from(n).ok())
-                                .ok_or_else(|| conversion("invalid byte"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    _ => return Err(conversion("expected bytes")),
-                };
-                if let T::BytesN(n) = ty {
-                    if bytes.len() != n.n as usize {
-                        return Err(conversion("fixed byte length mismatch"));
-                    }
-                }
-                if decode {
-                    Ok(serde_json::json!(bytes))
-                } else {
-                    Ok(Value::String(hex::encode(bytes)))
-                }
-            }
-            T::Udt(reference) => match self.udt(reference.name.as_slice())? {
-                ScSpecEntry::UdtStructV0(s) => {
-                    if s.fields.first().is_some_and(|f| f.name.as_slice() == b"0") {
-                        // Serde represents a single-field tuple struct as a
-                        // newtype (a scalar), while SEP-48 uses a one-item vec.
-                        if s.fields.len() == 1 {
-                            if decode {
-                                let Value::Array(mut values) = value else {
-                                    return Err(conversion("expected a newtype wire vector"));
-                                };
-                                if values.len() != 1 {
-                                    return Err(conversion("newtype arity mismatch"));
-                                }
-                                return recurse(values.remove(0), &s.fields[0].type_);
-                            }
-                            return Ok(Value::Array(vec![recurse(value, &s.fields[0].type_)?]));
-                        }
-                        let Value::Array(values) = value else {
-                            return Err(conversion("expected a tuple struct"));
-                        };
-                        if values.len() != s.fields.len() {
-                            return Err(conversion("tuple struct arity mismatch"));
-                        }
-                        Ok(Value::Array(
-                            values
-                                .into_iter()
-                                .zip(s.fields.iter())
-                                .map(|(v, f)| recurse(v, &f.type_))
-                                .collect::<Result<_, _>>()?,
-                        ))
-                    } else {
-                        let Value::Object(mut values) = value else {
-                            return Err(conversion("expected a named struct"));
-                        };
-                        if values.len() != s.fields.len() {
-                            return Err(conversion("struct field count mismatch"));
-                        }
-                        Ok(Value::Object(
-                            s.fields
-                                .iter()
-                                .map(|f| {
-                                    let name = f.name.to_utf8_string_lossy();
-                                    let v = values.remove(&name).ok_or_else(|| {
-                                        conversion(format!("missing field {name}"))
-                                    })?;
-                                    Ok((name, recurse(v, &f.type_)?))
-                                })
-                                .collect::<Result<_, SpecError>>()?,
-                        ))
-                    }
-                }
-                ScSpecEntry::UdtEnumV0(e) => {
-                    let case = e
-                        .cases
-                        .iter()
-                        .find(|c| match &value {
-                            Value::String(name) => c.name.as_slice() == name.as_bytes(),
-                            Value::Number(n) => n.as_u64() == Some(c.value.into()),
-                            _ => false,
-                        })
-                        .ok_or_else(|| conversion("unknown enum variant"))?;
-                    if decode {
-                        Ok(Value::String(case.name.to_utf8_string_lossy()))
-                    } else {
-                        Ok(Value::from(case.value))
-                    }
-                }
-                ScSpecEntry::UdtUnionV0(u) => {
-                    let (name, payload) = match value {
-                        Value::String(name) => (name, None),
-                        Value::Object(values) if values.len() == 1 => {
-                            let (name, payload) = values.into_iter().next().unwrap();
-                            (name, Some(payload))
-                        }
-                        _ => return Err(conversion("expected an externally tagged union")),
-                    };
-                    let case = u
-                        .cases
-                        .iter()
-                        .find(|c| match c {
-                            ScSpecUdtUnionCaseV0::VoidV0(c) => c.name.as_slice() == name.as_bytes(),
-                            ScSpecUdtUnionCaseV0::TupleV0(c) => {
-                                c.name.as_slice() == name.as_bytes()
-                            }
-                        })
-                        .ok_or_else(|| conversion("unknown union variant"))?;
-                    match (case, payload) {
-                        (ScSpecUdtUnionCaseV0::VoidV0(_), None) => Ok(Value::String(name)),
-                        (ScSpecUdtUnionCaseV0::TupleV0(c), Some(payload)) => {
-                            let payload = if c.type_.len() == 1 {
-                                recurse(payload, &c.type_[0])?
-                            } else {
-                                let Value::Array(values) = payload else {
-                                    return Err(conversion("expected a tuple payload"));
-                                };
-                                if values.len() != c.type_.len() {
-                                    return Err(conversion("union payload arity mismatch"));
-                                }
-                                Value::Array(
-                                    values
-                                        .into_iter()
-                                        .zip(c.type_.iter())
-                                        .map(|(v, t)| recurse(v, t))
-                                        .collect::<Result<_, _>>()?,
-                                )
-                            };
-                            Ok(Value::Object([(name, payload)].into_iter().collect()))
-                        }
-                        _ => Err(conversion("union payload mismatch")),
-                    }
-                }
-                _ => Err(conversion(
-                    "error enums are decoded through the contract error boundary",
-                )),
-            },
-            _ => Ok(value),
-        }
-    }
-}
-
-// Upstream documents panics for unsupported or mismatched values. Contain that
-// boundary so malformed, untrusted interfaces never unwind through callers.
-fn upstream<T>(f: impl FnOnce() -> Result<T, soroban_spec_tools::Error>) -> Result<T, SpecError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .map_err(|_| conversion("unsupported or malformed value in upstream spec conversion"))?
-        .map_err(|e| conversion(e.to_string()))
 }
 
 impl crate::Server {
